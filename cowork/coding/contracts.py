@@ -445,6 +445,24 @@ class SourceAttachment(BaseModel):
     url: str = Field(min_length=1, max_length=8_192)
 
 
+class LinearIssueContext(BaseModel):
+    """The issue's last update and the other issue identifiers visible from this scoped read."""
+
+    updated_at: str = Field(max_length=120)
+    parent: str | None
+    related: list[str]
+    blocks: list[str]
+    blocked_by: list[str]
+    relations_truncated: bool = Field(exclude_if=lambda truncated: not truncated)
+
+    @field_validator("updated_at")
+    @classmethod
+    def _with_timezone(cls, value: str) -> str:
+        if datetime.fromisoformat(value).tzinfo is None:
+            raise ValueError("Linear issue update time has no time zone")
+        return value
+
+
 class SourceContext(BaseModel):
     provider: Literal["github", "linear", "slack"]
     kind: Literal["issue", "pull_request", "conversation"]
@@ -457,7 +475,8 @@ class SourceContext(BaseModel):
     author: str = Field(default="", max_length=512)
     comments: list[SourceComment] = Field(default_factory=list, max_length=100)
     attachments: list[SourceAttachment] = Field(default_factory=list, max_length=100)
-    # Factory reports bounded provider reads. Existing Code response models omit these internal flags.
+    # Factory reports bounded provider reads and issue links. Keep Code's serialized response unchanged.
+    linear_context: LinearIssueContext | None = Field(default=None, exclude=True)
     comments_truncated: bool = Field(default=False, exclude=True)
     body_truncated: bool = Field(default=False, exclude=True)
 

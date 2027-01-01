@@ -126,8 +126,16 @@ def team_issue(*, identifier: str, team: str | None) -> bool:
     return team is not None and linear_issue_team(identifier=identifier) == team
 
 
-def _issue_text(item: SourceContext, body_field: str) -> dict:
+def _issue_text(*, item: SourceContext, body_field: str) -> dict:
     fields = {"title": item.title, body_field: item.body, "comments": []}
+    if links := item.linear_context:
+        refs = [*links.related, *links.blocks, *links.blocked_by]
+        if links.parent is not None:
+            refs.append(links.parent)
+        # Other teams' identifiers are references only. Each subsequent read still checks the Project's team.
+        if any(len(ref) > 512 or linear_issue_team(identifier=ref) is None for ref in refs):
+            raise WorkspaceError("Linear returned an invalid issue identifier")
+        fields.update(links.model_dump())
     if item.body_truncated:
         fields[f"{body_field}_truncated"] = True
     if item.comments_truncated:
@@ -239,7 +247,7 @@ class FactoryConnectorReader:
             item = self.integrations.read(self.project, SourceContextRequest(
                 provider="github", kind="issue", url=url, connection_name=connection,
             ), github_origin=target.origin)
-            result = _issue_text(item, "body")
+            result = _issue_text(item=item, body_field="body")
             state, actual_url = item.state, item.url
         if actual_url.casefold() != url.casefold():
             raise FactoryConnectorRefusal("out_of_scope")
@@ -267,11 +275,13 @@ class FactoryConnectorReader:
         try:
             item = self.integrations.read(self.project, SourceContextRequest(
                 provider="linear", kind="issue", url=identifier, connection_name=next(iter(self.linear_names)),
-            ), linear_team=self.team)
+            ), linear_team=self.team, include_linear_context=True)
         except DeveloperConnectionUnusable:
             raise FactoryConnectorRefusal(LINEAR_CONNECTION_UNUSABLE) from None
+        if item.linear_context is None:
+            raise WorkspaceError("Linear returned an incomplete issue lookup")
         return {
-            "id": item.external_id, "state": item.state, "url": item.url, **_issue_text(item, "description"),
+            "id": item.external_id, "state": item.state, "url": item.url, **_issue_text(item=item, body_field="description"),
         }
 
     def _search(self, *, query: str, limit: int) -> dict:

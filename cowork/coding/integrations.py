@@ -14,7 +14,7 @@ import httpx
 from anton.core.mcp.servers import mcp_server_url
 from pydantic import BaseModel
 
-from cowork.coding.contracts import SourceAttachment, SourceComment
+from cowork.coding.contracts import LinearIssueContext, SourceAttachment, SourceComment
 from cowork.coding.git_transport import GitConfigEntry, with_git_config
 from cowork.coding.github_pull_requests import GitHubPullRequests
 from cowork.coding.project_models import (
@@ -52,6 +52,44 @@ from cowork.services.connectors.identity import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LINEAR_RELATION_LIMIT = 50
+
+
+def _linear_context(*, issue: dict[str, Any]) -> LinearIssueContext:
+    """Linear stores a related link in either direction. A blocking link runs from issue to relatedIssue."""
+    related: list[str] = []
+    blocks: list[str] = []
+    blocked_by: list[str] = []
+    truncated = False
+    for field, peer, blocking in (
+        ("relations", "relatedIssue", blocks),
+        ("inverseRelations", "issue", blocked_by),
+    ):
+        page = issue[field]
+        nodes, more = page["nodes"], page["pageInfo"]["hasNextPage"]
+        if not isinstance(nodes, list) or not isinstance(more, bool):
+            raise WorkspaceError("Linear returned an incomplete issue relation page")
+        truncated |= more or len(nodes) > _LINEAR_RELATION_LIMIT
+        for node in nodes[:_LINEAR_RELATION_LIMIT]:
+            kind = node["type"]
+            if kind in ("duplicate", "similar"):
+                continue
+            if kind not in ("related", "blocks"):
+                raise WorkspaceError("Linear returned an unknown relation type")
+            targets = related if kind == "related" else blocking
+            targets.append(node[peer]["identifier"])
+    parent = issue["parent"]
+    if parent is not None and not parent["identifier"]:
+        raise WorkspaceError("Linear returned an incomplete parent")
+    return LinearIssueContext(
+        updated_at=issue["updatedAt"],
+        parent=parent["identifier"] if parent is not None else None,
+        related=list(dict.fromkeys(related)),
+        blocks=list(dict.fromkeys(blocks)),
+        blocked_by=list(dict.fromkeys(blocked_by)),
+        relations_truncated=truncated,
+    )
 
 
 def code_provider_mcp_url(provider: str) -> str | None:
@@ -191,10 +229,10 @@ class DeveloperIntegrationService:
 
     def read(
         self, project: CodeProject | None, request: SourceContextRequest, *,
-        github_origin: str | None = None, linear_team: str | None = None,
+        github_origin: str | None = None, linear_team: str | None = None, include_linear_context: bool = False,
     ) -> SourceContext:
         scoped = github_origin is not None or linear_team is not None
-        if scoped and project is None:
+        if (scoped and project is None) or (include_linear_context and linear_team is None):
             raise ProjectSourceOutOfScope("out_of_scope")
         connection, fields = (
             self._connection(project, request.provider, request.connection_name, exact=scoped)
@@ -206,7 +244,7 @@ class DeveloperIntegrationService:
                 self._check_github_origin(fields=fields, origin=github_origin)
             return self._read_github(request, connection, fields, scoped=github_origin is not None)
         if request.provider == "linear":
-            return self._read_linear(request, connection, fields, team=linear_team)
+            return self._read_linear(request, connection, fields, team=linear_team, include_context=include_linear_context)
         return self._read_slack(request, connection, fields)
 
     def hosted_mcp_token(self, project: CodeProject, connection: ProjectConnection) -> str | None:
@@ -656,14 +694,14 @@ class DeveloperIntegrationService:
         request: SourceContextRequest,
         connection: ProjectConnection,
         fields: dict[str, Any],
-        *, team: str | None = None,
+        *, team: str | None = None, include_context: bool = False,
     ) -> SourceContext:
         identifier = self._linear_identifier(request.url)
         token = (
             self._linear_authorization(fields=fields) if team is not None
             else self._secret(fields, "access_token", "api_key", "token")
         )
-        issue = self._linear_issue(identifier, token, team=team)
+        issue = self._linear_issue(identifier, token, team=team, include_context=include_context)
         body = str(issue.get("description") or "")
         discussion = issue.get("comments") or {}
         return SourceContext(
@@ -690,6 +728,7 @@ class DeveloperIntegrationService:
                 if isinstance(item, dict)
             ],
             comments_truncated=bool((discussion.get("pageInfo") or {}).get("hasNextPage")),
+            linear_context=_linear_context(issue=issue) if include_context else None,
             attachments=[
                 SourceAttachment(
                     id=str(item.get("id") or ""),
@@ -701,7 +740,9 @@ class DeveloperIntegrationService:
             ],
         )
 
-    def _linear_issue(self, identifier: str, token: str, *, team: str | None = None) -> dict[str, Any]:
+    def _linear_issue(
+        self, identifier: str, token: str, *, team: str | None = None, include_context: bool = False,
+    ) -> dict[str, Any]:
         fields = (
             "id identifier title description url state { name } creator { name } "
             "comments(first: 50) { pageInfo { hasNextPage } nodes { id body url createdAt user { name } } } "
@@ -711,6 +752,14 @@ class DeveloperIntegrationService:
             query = f"query CodeIssue($id: String!) {{ issue(id: $id) {{ {fields} }} }}"
             variables: dict[str, Any] = {"id": identifier}
         else:
+            if include_context:
+                fields += (
+                    " updatedAt parent { identifier } "
+                    f"relations(first: {_LINEAR_RELATION_LIMIT}) {{ "
+                    "pageInfo { hasNextPage } nodes { type relatedIssue { identifier } } } "
+                    f"inverseRelations(first: {_LINEAR_RELATION_LIMIT}) {{ "
+                    "pageInfo { hasNextPage } nodes { type issue { identifier } } }"
+                )
             query = (
                 "query ProjectIssue($filter: IssueFilter!) { issues(first: 1, filter: $filter, includeArchived: true) { "
                 f"nodes {{ team {{ key }} {fields} }} }} }}"

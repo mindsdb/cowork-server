@@ -256,7 +256,8 @@ class _Linear:
         def scope(*, db_uri: str, project_id: str):
             return CodeProject(id=project_id, name="alpha", connections=connections), team
 
-        def issue(service, identifier: str, token: str, *, team: str | None = None) -> dict:
+        def issue(service, identifier: str, token: str, *, team: str | None = None, include_context: bool = False) -> dict:
+            assert not include_context
             self.calls.append((identifier, team))
             if callable(self.answer):
                 return self.answer(identifier)

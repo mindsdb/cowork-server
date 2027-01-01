@@ -1911,7 +1911,7 @@
             }
           },
           {
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "start-work",
             "label": "start-work",
             "name": "start-work",
@@ -3462,7 +3462,7 @@
             }
           },
           {
-            "factoryRequires": "findings-format",
+            "factoryRequires": "findings-format, work-item-format",
             "id": "cowork-factory:start-work",
             "label": "cowork-factory:start-work",
             "name": "start-work",

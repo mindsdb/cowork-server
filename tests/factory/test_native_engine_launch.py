@@ -227,7 +227,7 @@ async def test_native_factory_start_scoped_bridge_and_resume(
                 skill.name for group in response.data for skill in group.skills
                 if skill.enabled and Path(skill.path.root).resolve().is_relative_to(Path(root).resolve())
             }
-            assert snapshot_skills == {"small-fix", "start-work", "findings-format"}
+            assert snapshot_skills == {"small-fix", "start-work", "findings-format", "work-item-format"}
             assert [
                 skill.enabled for group in response.data for skill in group.skills if Path(skill.path.root) == personal_copy
             ] == [False]
@@ -266,7 +266,7 @@ async def test_native_factory_start_scoped_bridge_and_resume(
         assert {
             skill.name for group in listings.data for skill in group.skills if skill.enabled
             and Path(skill.path.root).resolve().is_relative_to(child_root)
-        } == {"small-fix", "start-work", "findings-format"}
+        } == {"small-fix", "start-work", "findings-format", "work-item-format"}
 
 
 async def test_a_resumed_agent_and_its_fork_hold_the_applied_team_file_once(

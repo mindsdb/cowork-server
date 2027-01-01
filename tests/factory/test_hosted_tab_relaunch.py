@@ -235,7 +235,9 @@ async def test_a_restore_after_a_quit_starts_the_agent_again_on_its_conversation
             "tab_open": True, "ports": {}, "sideload_locked": False, "hooks_locked": False, "start_line": None, "trust_step": False, "ask_first": False,
             "plan_approved": False, "pick_hint": None,
         }
-        assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
+        assert [skill["name"] for skill in answer["plugin_skills"]] == [
+            "start-work", "findings-format", "work-item-format",
+        ]
         for skill in answer["plugin_skills"]:
             assert_inline_builtin(skill)
         assert "Never touch the vendored folder." in answer["memory_md"]

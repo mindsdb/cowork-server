@@ -333,7 +333,9 @@ async def test_a_yes_marks_the_go_used_and_records_the_launch_in_one_write(store
         }
         # The go made the project's images/ for the agent to read.
         assert Path(images_folder(store)).is_dir()
-        assert [skill["name"] for skill in answer["plugin_skills"]] == ["start-work", "findings-format"]
+        assert [skill["name"] for skill in answer["plugin_skills"]] == [
+            "start-work", "findings-format", "work-item-format",
+        ]
         for skill in answer["plugin_skills"]:
             assert_inline_builtin(skill)
         memory = answer["memory_md"]
@@ -989,12 +991,13 @@ async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):
     async with _client() as client:
         response = await check(client, session_id=session)
     assert response.status_code == 200, response.text
-    start_work, findings = response.json()["plugin_skills"]
+    start_work, findings, ticket_format = response.json()["plugin_skills"]
     assert start_work == {
         "name": "start-work",
-        # Without Claude Code's switch, and with the built-in's requirement the skill leaves out.
+        # Without Claude Code's switch, and with the built-in's requirements the skill leaves out.
         "markdown": "---\nname: start-work\ndescription: My Start work.\nmetadata:\n  cowork.builtin: start-work\n"
-                    '  cowork.requires: "cowork-factory:findings-format"\n---\nMy way to start.\n',
+                    '  cowork.requires: "cowork-factory:findings-format, cowork-factory:work-item-format"'
+                    '\n---\nMy way to start.\n',
         # The bundle's own file first, which the plugin's file cap never drops.
         "files": [
             {"path": "replaced/built-in.md",
@@ -1002,10 +1005,12 @@ async def test_a_yes_bundles_your_skill_in_place_of_the_built_in(store):
             {"path": "references/checklist.md", "text": "Check twice.\n", "executable": False},
         ],
     }
-    assert findings["files"] == []
+    assert_inline_builtin(findings)
+    assert_inline_builtin(ticket_format)
     bundle = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / session)
     assert [(skill.name, skill.layer, skill.replaced) for skill in bundle.skills] == [
         ("start-work", "yours", ["built_in"]), ("findings-format", "built_in", []),
+        ("work-item-format", "built_in", []),
     ]
 
 
@@ -1153,6 +1158,7 @@ async def test_the_operators_managed_skill_wins_the_go_in_desktop_and_org_mode(
     bundle = read_bundle(snapshot=launches.hosted_skill_runtime().snapshots / session)
     assert [(skill.name, skill.layer, skill.replaced) for skill in bundle.skills] == [
         ("start-work", "managed", ["built_in"]), ("findings-format", "built_in", []),
+        ("work-item-format", "built_in", []),
     ]
 
 

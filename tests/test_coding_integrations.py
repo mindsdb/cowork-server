@@ -479,7 +479,9 @@ def test_linear_and_slack_reads_use_their_connected_credentials(tmp_path: Path, 
         requests.append(request)
         if request.url.host == "api.linear.app":
             assert request.headers["Authorization"] == "linear-secret"
-            assert json.loads(request.content)["variables"] == {"id": "ENG-19"}
+            payload = json.loads(request.content)
+            assert payload["variables"] == {"id": "ENG-19"}
+            assert "updatedAt" not in payload["query"] and "relations(" not in payload["query"]
             return httpx.Response(200, json={"data": {"issue": {
                 "id": "linear-id", "identifier": "ENG-19", "title": "Multi-repo delivery",
                 "description": "Ship both repositories.",
@@ -505,6 +507,7 @@ def test_linear_and_slack_reads_use_their_connected_credentials(tmp_path: Path, 
     ))
 
     assert linear.external_id == "ENG-19"
+    assert "linear_context" not in linear.model_dump()
     assert slack.body == "First\n\nSecond"
     assert len(requests) == 2
 

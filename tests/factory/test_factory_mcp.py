@@ -336,7 +336,15 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
             assert body["variables"]["filter"]["number"] == {"eq": 8}
             item = {"id": "fixture-issue-8", "identifier": "ENG-8", "team": {"key": "ENG"}, "title": "Fix login",
                     "description": "Issue description", "url": "https://linear.app/work/issue/ENG-8",
-                    "state": {"name": "Todo"}, "comments": {"nodes": []}}
+                    "state": {"name": "Todo"}, "comments": {"nodes": []},
+                    "updatedAt": "2026-01-01T00:00:00Z", "parent": {"identifier": "ENG-1"},
+                    "relations": {"pageInfo": {"hasNextPage": True}, "nodes": [
+                        {"type": "related", "relatedIssue": {"identifier": "OPS-7"}},
+                        {"type": "blocks", "relatedIssue": {"identifier": "ENG-9"}},
+                    ]},
+                    "inverseRelations": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                        {"type": "blocks", "issue": {"identifier": "ENG-2"}},
+                    ]}}
             return httpx.Response(200, json={"data": {"issues": {"nodes": [item]}}})
         if request.url.path == "/graphql":
             assert request.url.host == "api.github.com" and request.method == "POST"
@@ -405,7 +413,12 @@ async def test_connector_read_uses_the_launch_project_and_named_account(
     assert thread["id"] == "t1" and thread["comments"][0]["body"] == "Check the fallback"
     issue = await bridge("linear_issue_get", id="ENG-8")
     assert not issue["isError"], issue
-    assert json.loads(issue["content"][0]["text"])["description"] == "Issue description"
+    ticket = json.loads(issue["content"][0]["text"])
+    assert ticket["description"] == "Issue description"
+    assert ticket["updated_at"] == "2026-01-01T00:00:00Z"
+    assert ticket["parent"] == "ENG-1" and ticket["related"] == ["OPS-7"]
+    assert ticket["blocks"] == ["ENG-9"] and ticket["blocked_by"] == ["ENG-2"]
+    assert ticket["relations_truncated"] is True
     update_connections(db_uri=scope.db_uri, project_id=UUID(scope.project_id),
                        patch=ProjectConnectionsPatch(repository_connections={"repo": None}))
     before = list(requests)
