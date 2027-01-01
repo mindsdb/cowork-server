@@ -36,6 +36,8 @@ from cowork.services.connectors.connector_test_flow import (
     CONNECTION_GONE,
     ENDED,
     NOT_ALLOWED,
+    NOT_LISTED_NOW,
+    NOT_SAVED_NOW,
     advance,
     end_unconfirmed,
     record_outcome,
@@ -225,7 +227,7 @@ async def confirm_route(answer: ConnectorTestAnswer, scope: TenantScopeDep) -> d
         return {"patch": await end_unconfirmed(entry, reason)}
     except Exception:
         logger.exception("Could not save a confirmed %s connection", entry.connector_id)
-        reason = "Cowork could not save the connection. Submit the form again."
+        reason = NOT_LISTED_NOW if entry.grant_slug else NOT_SAVED_NOW
         return {"patch": await end_unconfirmed(entry, reason)}
     await record_outcome(entry, f"Saved as `{slug}`." + (note or ""))
     return {"patch": saved_patch(entry.form_id, slug), "saved_slug": slug, "user_label": user_label}

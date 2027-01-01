@@ -33,7 +33,7 @@ from cowork.models.custom_connector import CustomConnector
 from cowork.schemas.connectors import ConnectorTestAnswer
 from cowork.server import create_app
 from cowork.services.connectors import connector_test_flow, connector_test_run, pending_tests as pending_module
-from cowork.services.connectors.connector_test_flow import CANCELLED, ENDED, NOT_ALLOWED
+from cowork.services.connectors.connector_test_flow import CANCELLED, CONNECTION_GONE, ENDED, NOT_ALLOWED, NOT_LISTED_NOW
 from cowork.services.connectors.pending_tests import PendingTest, PendingTests
 from cowork.services.connectors.persist import own_vault_for_scope, vault_for_scope
 from cowork.services.connectors.sealed_vault import SEALED_FIELD, SealedDataVault
@@ -439,9 +439,27 @@ class TestAGrantStaysSavedWhenItsTestIsNotConfirmed:
             broken.setattr(saved.vault, "read_record", unreadable)
             answer = await confirm_route(ConnectorTestAnswer(confirm_id=waiting["confirm_id"]), LOCAL_SCOPE)
 
-        reason = "Cowork could not save the connection. Submit the form again."
-        self._check(saved, slug, reason)
-        self._check_patch(answer["patch"], slug, reason)
+        self._check(saved, slug, NOT_LISTED_NOW)
+        self._check_patch(answer["patch"], slug, NOT_LISTED_NOW)
+
+    @pytest.mark.asyncio
+    async def test_a_connection_deleted_while_its_test_waited_is_not_called_saved(self, api, saved):
+        waiting, slug = await self._waiting(saved, "connector.test_preview")
+        saved.vault.delete("planner", slug)
+        await cancel_route(ConnectorTestAnswer(confirm_id=waiting["confirm_id"]), LOCAL_SCOPE)
+        assert saved.turns[-1]["text"] == f"Not saved: {CANCELLED}"
+
+    @pytest.mark.asyncio
+    async def test_confirming_a_deleted_connection_says_it_is_gone(self, api, saved):
+        waiting, slug = await self._waiting(saved, "connector.test_preview")
+        saved.vault.delete("planner", slug)
+
+        answer = await confirm_route(ConnectorTestAnswer(confirm_id=waiting["confirm_id"]), LOCAL_SCOPE)
+
+        assert set(answer) == {"patch"} and answer["patch"]["form_error"] == CONNECTION_GONE
+        assert saved.turns[-1]["text"] == f"Not saved: {CONNECTION_GONE}"
+        with Session(saved.engine) as session:
+            assert session.exec(select(CustomConnector)).all() == []
 
 
 @pytest.fixture(autouse=True)

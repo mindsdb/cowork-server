@@ -17,7 +17,7 @@ from cowork.db.units import conversation_writes, run_db
 from cowork.services.connectors.connector_test_run import run_test_request
 from cowork.services.connectors.custom_connectors import CustomConnectorService, UnstorableFormError
 from cowork.services.connectors.pending_tests import PendingTest, pending_tests
-from cowork.services.connectors.persist import persist_connection, vault_for_scope
+from cowork.services.connectors.persist import ConnectionNotFoundError, persist_connection, vault_for_scope
 from cowork.services.conversations import ConversationService
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,9 @@ WAITING_FOR_CONFIRMATION = "Waiting for you to confirm the test result."
 NOT_ALLOWED = "you did not allow the private address."
 CANCELLED = "you cancelled the test result."
 CONNECTION_CHANGED = "The saved connection changed after this test. Submit the form again to test it as it is now."
-CONNECTION_GONE = "The saved connection this step adds to is gone. Connect it again first."
+CONNECTION_GONE = "The saved connection is gone. Connect it again first."
+NOT_SAVED_NOW = "Cowork could not save the connection. Submit the form again."
+NOT_LISTED_NOW = "Cowork could not finish adding it. Sign in again to add it."
 # Any end the member did not choose: a new form, a closed panel, a cleared form.
 ENDED = "the connection test ended before it was answered."
 
@@ -95,7 +97,8 @@ async def save_confirmed(entry: PendingTest) -> tuple[str, str | None, str | Non
 
     Raises:
         ConnectionChangedError, ConnectionNotFoundError: when the connection a
-            follow-up step adds to changed or went away while the test waited.
+            follow-up step adds to, or a grant saved, changed or went away
+            while the test waited.
     """
     vault = vault_for_scope(entry.scope)
     slug = entry.grant_slug or persist_connection(
@@ -103,7 +106,9 @@ async def save_confirmed(entry: PendingTest) -> tuple[str, str | None, str | Non
         label=entry.label, user_label=entry.user_label, extends=bool(entry.extends_name),
         spec_form=entry.form_spec, tested_fields=entry.tested_fields, vault=vault, scope=entry.scope,
     )
-    record = vault.read_record(entry.connector_id, slug) or {}
+    record = vault.read_record(entry.connector_id, slug)
+    if record is None:
+        raise ConnectionNotFoundError(f"No {entry.connector_id} connection named {slug!r} is saved any more.")
     user_label = str(record.get("fields", {}).get("_user_label", "")).strip() or None
     note = None
     if entry.handcrafted and not entry.extends_name:
@@ -142,14 +147,25 @@ def grant_saved_patch(form_id: str, slug: str) -> dict[str, Any]:
     }
 
 
+def _grant_is_gone(entry: PendingTest) -> bool:
+    """Whether the connection ``entry``'s grant saved was deleted since. A
+    vault that cannot be read counts as still holding it."""
+    try:
+        return vault_for_scope(entry.scope).read_record(entry.connector_id, entry.grant_slug) is None
+    except Exception:
+        logger.exception("Could not check a %s connection after its test ended", entry.connector_id)
+        return False
+
+
 async def end_unconfirmed(entry: PendingTest, reason: str) -> dict[str, Any]:
     """Record that ``entry``'s test ended without a confirmed result, and
     return the form patch that says so.
 
     A provider's grant was saved before its test, so there the connection
-    stays and only the connector's definition is skipped.
+    stays and only the connector's definition is skipped, unless someone
+    deleted the connection while the test waited.
     """
-    if entry.grant_slug is None:
+    if entry.grant_slug is None or _grant_is_gone(entry):
         await record_outcome(entry, f"Not saved: {reason}")
         return failed_patch(entry.form_id, reason)
     skipped = f"It was not added to your connectors list: {reason}"
