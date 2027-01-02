@@ -9,6 +9,7 @@ policy hides anything from.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import threading
@@ -573,6 +574,9 @@ def test_a_held_write_lock_stops_neither_a_read_nor_the_rest_of_cowork_nor_the_s
             return await asyncio.gather(*creates), took
 
     holder = threading.Thread(target=hold)
+    # With the whole suite loaded, a full garbage collection can stop this process for seconds. That is no create's wait.
+    gc.collect()
+    gc.disable()
     holder.start()
     try:
         assert held.wait(10)
@@ -580,6 +584,7 @@ def test_a_held_write_lock_stops_neither_a_read_nor_the_rest_of_cowork_nor_the_s
         creates, took = asyncio.run(storm())
         gave_up = time.monotonic() - began
     finally:
+        gc.enable()
         release.set()
         holder.join()
 
