@@ -150,6 +150,18 @@ def test_what_already_moves_the_agent_on_hides_the_wait(store, hides):
     assert _wait(store) is None and not _searched(store)
 
 
+def test_an_open_ask_takes_the_place_of_the_wait(store):
+    _asked_and_waited(store)
+    store.ask(session_id=AGENT)
+    assert _wait(store) is None and _searched(store)
+
+
+def test_a_closed_work_item_shows_no_wait(store):
+    _asked_and_waited(store)
+    store.close()
+    assert _wait(store) is None and not _searched(store)
+
+
 def test_an_open_hand_off_takes_the_place_of_the_wait(store):
     _asked_and_waited(store)
     store.hand_off(session_id=AGENT, flow_agent="build", harness="claude_code")
