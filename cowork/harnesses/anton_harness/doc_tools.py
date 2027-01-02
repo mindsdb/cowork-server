@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,14 @@ from cowork.docs.prompt import DOC_PROMPT, DOC_SKILL_LABEL
 from cowork.docs.tools import (
     DOC_TOOL_NAMES,
     DOC_TOOL_SPECS,
+    AskToEdit,
     DocToolContext,
     DocToolResult,
     OnWritten,
     edit_label,
     run_doc_tool,
 )
+from cowork.harnesses.anton_harness.publish_card import ask_to_edit_shared_doc
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,7 @@ def _track(session: Any, artifacts_dir: Path, slug: str, summary: str) -> None:
 
 async def _stream(
     ctx: DocToolContext, name: str, tc_input: dict, artifacts_dir: Path, on_written: OnWritten,
+    ask_to_edit: AskToEdit | None,
 ) -> AsyncIterator[str | DocToolResult]:
     """run_doc_tool's steps as they come, then its result."""
     steps: asyncio.Queue[str] = asyncio.Queue()
@@ -61,7 +65,8 @@ async def _stream(
         steps.put_nowait(text)
 
     task = asyncio.create_task(
-        run_doc_tool(ctx, name, tc_input, emit, artifacts_dir=artifacts_dir, on_written=on_written)
+        run_doc_tool(ctx, name, tc_input, emit, artifacts_dir=artifacts_dir, on_written=on_written,
+                     ask_to_edit=ask_to_edit)
     )
     step: asyncio.Future | None = None
     try:
@@ -83,7 +88,7 @@ async def _stream(
             task.cancel()
 
 
-def _handler(ctx: DocToolContext, name: str):
+def _handler(ctx: DocToolContext, name: str, *, ask_first: bool):
     async def handle(session: Any, tc_input: dict) -> Any:
         artifacts_dir = ctx.artifacts_dir(session)
         summary = _TRACK_SUMMARY.get(name)
@@ -92,7 +97,8 @@ def _handler(ctx: DocToolContext, name: str):
             if summary is not None:
                 _track(session, artifacts_dir, slug, summary)
 
-        async for item in _stream(ctx, name, tc_input, artifacts_dir, written):
+        ask_to_edit = partial(ask_to_edit_shared_doc, session) if ask_first else None
+        async for item in _stream(ctx, name, tc_input, artifacts_dir, written, ask_to_edit):
             if isinstance(item, DocToolResult):
                 yield ToolOutcome(content=item.text, ok=item.ok)
             else:
@@ -101,11 +107,14 @@ def _handler(ctx: DocToolContext, name: str):
     return handle
 
 
-def build_doc_tools(ctx: DocToolContext) -> list[ToolDef]:
+def build_doc_tools(ctx: DocToolContext, *, ask_first: bool = False) -> list[ToolDef]:
     """``list_docs`` carries the docs prompt; the others wait for the
-    ``doc-tools`` skill (cowork.docs.prompt)."""
+    ``doc-tools`` skill (cowork.docs.prompt). ``ask_first`` is for a Factory
+    agent's turn: an edit of a doc that someone other than the person can
+    open waits for their answer on a card (publish_card)."""
     return [
-        ToolDef(name=name, description=description, input_schema=schema, handler=_handler(ctx, name),
+        ToolDef(name=name, description=description, input_schema=schema,
+                handler=_handler(ctx, name, ask_first=ask_first),
                 **({"prompt": DOC_PROMPT} if name == "list_docs" else {"unlock_skill": DOC_SKILL_LABEL}))
         for name, description, schema in DOC_TOOL_SPECS
     ]

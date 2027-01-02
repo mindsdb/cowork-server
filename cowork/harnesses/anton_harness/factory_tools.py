@@ -1,12 +1,13 @@
-"""How an Anton work-item chat reaches GitHub, Linear and custom MCP servers.
+"""How an Anton work-item chat reaches connected services, and what it asks before a write.
 
 In a Factory turn each GitHub connection on github.com and each Linear
 connection reaches anton as an MCP connection with write access
 (FactoryConnectionsVault). anton then builds the hosted server's ``github__``
 and ``linear__`` tools from it and keeps its token out of every cell's
-environment. confirm_connector_writes puts each write-tier call of those
-tools, and of a custom MCP server's, behind a card the person approves. A
-GitHub Enterprise connection has no hosted server, so the turn doesn't see it.
+environment. A GitHub Enterprise connection has no hosted server, so the turn
+doesn't see it. confirm_connector_writes puts each call of a connector tool
+that isn't a known read, whatever its service, behind a card the person
+approves.
 """
 
 from __future__ import annotations
@@ -15,20 +16,24 @@ import asyncio
 import json
 import logging
 import os
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any
 
 from anton.core.datasources.data_vault import _slug_env_prefix, withheld_fields
-from anton.core.mcp.access import allowed_for_mode
+from anton.core.mcp import access as anton_access
+from anton.core.mcp.access import TOOL_ACCESS, allowed_for_mode
 from anton.core.mcp.names import ToolNameParts, parse_namespaced_tool_name, registrable_tool_name
+from anton.core.mcp.servers import MCP_SERVER_URLS
 from anton.core.tools.registry import ToolOutcome
 from anton.core.tools.tool_defs import ToolDef
-from anton.core.utils.scratchpad import ask_approval_card
 
 from cowork.coding.integrations import credential_field, github_host
-from cowork.common.unshown_text import UNSHOWN_CATEGORIES
+from cowork.harnesses.anton_harness.factory_cards import (
+    MAX_CARD_CHARS, MAX_SHOWN_CHARS, ask_card, card_part, code_span, drawn_card, hides_text, named_arguments,
+    plain_arguments,
+)
 from cowork.services.connectors.app_held import MCP_METHOD, secure_keys_naming
 from cowork.services.connectors.custom_mcp import CUSTOM_MCP_ENGINE
 from cowork.services.connectors.identity import connection_label
@@ -38,9 +43,12 @@ logger = logging.getLogger(__name__)
 
 GITHUB_ENGINE = "github"
 LINEAR_ENGINE = "linear"
-#: The engines whose connections a Factory turn reads as MCP connections to
-#: the provider's hosted server (anton.core.mcp.servers.MCP_SERVER_URLS).
-HOSTED_ENGINES = frozenset({GITHUB_ENGINE, LINEAR_ENGINE})
+#: The engines whose connections, whatever method saved them, a Factory turn
+#: reads as MCP connections to the provider's hosted server
+#: (anton.core.mcp.servers.MCP_SERVER_URLS). It says nothing about which tools
+#: ask. HubSpot, Notion and Slack stay out: their other methods save a token
+#: their hosted server doesn't take.
+READ_AS_MCP_ENGINES = frozenset({GITHUB_ENGINE, LINEAR_ENGINE})
 
 
 def _hidden_in_factory(*, engine: str, fields: Mapping[str, Any]) -> bool:
@@ -54,7 +62,7 @@ def _reads_as_mcp(*, engine: str, fields: Mapping[str, Any]) -> bool:
     """Whether a Factory turn reads the saved connection as an MCP connection:
     a GitHub (github.com) or Linear one saved with any other method."""
     return (
-        engine in HOSTED_ENGINES
+        engine in READ_AS_MCP_ENGINES
         and fields.get("_method") != MCP_METHOD
         and not _hidden_in_factory(engine=engine, fields=fields)
     )
@@ -179,8 +187,8 @@ def enterprise_connections_guidance(*, names: list[str]) -> str:
 
 @dataclass(frozen=True)
 class HostedConnection:
-    """A GitHub or Linear connection of the turn: its record name, which anton names its tools by, and the name its
-    approval cards show."""
+    """A connection of the turn to a service with a hosted MCP server: its record name, which anton names its tools
+    by, and the name its approval cards show."""
 
     engine: str
     name: str
@@ -188,12 +196,12 @@ class HostedConnection:
 
 
 def hosted_connections(*, vault: Any, connections: list[dict[str, str]]) -> list[HostedConnection]:
-    """Each GitHub and Linear connection of ``connections``, labeled with the name it was given
-    (``connection_label``), else its record name."""
+    """Each connection of ``connections`` to a service with a hosted MCP server (``MCP_SERVER_URLS``), labeled with
+    the name it was given (``connection_label``), else its record name."""
     hosted = []
     for entry in connections:
         engine, name = entry.get("engine"), entry.get("name")
-        if engine not in HOSTED_ENGINES or not name:
+        if engine not in MCP_SERVER_URLS or not name:
             continue
         fields = (vault.read_record(engine, name) or {}).get("fields") or {}
         hosted.append(HostedConnection(engine=engine, name=name, label=connection_label(fields) or name))
@@ -247,32 +255,59 @@ async def rate_custom_tools(*, vault: Any, connections: list[dict[str, str]]) ->
     return rated
 
 
-#: Arguments that name what a write touches. The card and its stored summary
-#: show them. The names are the write tools' own: GitHub's MCP server
-#: (github/github-mcp-server, pkg/github) and Linear's hosted one, whose write
-#: tools anton's ``TOOL_ACCESS`` lists.
+#: Reads that anton's ``TOOL_ACCESS`` doesn't list, by engine, from Notion's
+#: public reference of its MCP tools. Only the approval cards read this table:
+#: a tool here still isn't registered on a read-mode connection.
+READS_ANTON_LEAVES_OUT: Mapping[str, frozenset[str]] = MappingProxyType({
+    "notion": frozenset({
+        "notion-ai-search", "notion-calendar-list-calendar-resources", "notion-calendar-list-calendars",
+        "notion-calendar-list-contacts", "notion-calendar-list-coworkers-events", "notion-calendar-list-events",
+        "notion-connector-search", "notion-download-attachment", "notion-download-skill", "notion-get-async-task",
+        "notion-get-enabled-skills", "notion-get-file-content", "notion-get-groups", "notion-get-session-status",
+        "notion-get-suggested-edit", "notion-get-tool-access", "notion-get-version-changes",
+        "notion-list-page-backlinks", "notion-list-pages", "notion-list-session-events",
+        "notion-query-meeting-notes", "notion-query-sessions", "notion-read-session-event", "notion-search-agents",
+        "notion-search-sessions", "notion-view-version", "notion-wait-session",
+    }),
+})
+
+#: Arguments that name what a write touches. The card and its summary, which
+#: names the ask in the Inbox, show them. The names are the write tools' own:
+#: GitHub's MCP server (github/github-mcp-server, pkg/github) and Linear's
+#: hosted one, whose write tools anton's ``TOOL_ACCESS`` lists.
 IDENTIFIER_FIELDS = (
     "owner", "repo", "repository", "id", "issueId", "issue", "issue_number", "pullNumber", "comment_id", "commentId",
     "sub_issue_id", "urlOrId", "path", "parentId", "projectId", "documentId", "initiativeId", "milestoneId",
     "statusUpdateId", "threadId", "team",
 )
-#: Arguments that decide what a write does, from the same tools. Only the card
-#: in the chat shows them: a title can hold private text, and the stored
-#: summary keeps to identifiers. ``files[].path`` is shown with them.
+#: Arguments that decide what a write does, from the same tools. The card
+#: shows them and the summary leaves them out: a title can hold private text.
+#: ``files[].path`` is shown with them.
 DECISIVE_FIELDS = (
     "name", "organization", "branch", "from_branch", "base", "head", "merge_method", "mergeMethod", "method", "state",
     "state_reason", "duplicate_of", "duplicateOf", "replace_parent", "event", "reaction", "draft", "private",
     "allow_symlink_write", "user", "assignee", "delegate", "project", "resolved", "title",
 )
-#: The longest value a card shows. A longer one is refused, never cut.
-MAX_SHOWN_CHARS = 200
+#: The engines the two lists come from, each with the listed names that hold
+#: words people chose: a title, or what someone named a Linear project, team or
+#: state. A long one, or one with a joined emoji, is shown like any other text.
+#: A plain value of any other listed name that a line of the card can't show
+#: whole is refused there, never cut. Another service can hold anything under
+#: the same name, so its value is shown like any other argument, and so is an
+#: object or a list for every engine.
+_NAMED_BY_PEOPLE: Mapping[str, frozenset[str]] = MappingProxyType({
+    GITHUB_ENGINE: frozenset({"name", "title"}),
+    LINEAR_ENGINE: frozenset({"name", "title", "team", "project", "state", "assignee", "delegate"}),
+})
 #: The most files a card lists.
 MAX_SHOWN_FILES = 20
 
 
 @dataclass(frozen=True)
 class _Card:
-    """A write's approval card: ``prompt`` is shown in the chat, ``summary`` is stored."""
+    """A write's approval card. The whole ``prompt`` is stored with the ask, any body it shows included
+    (``cowork.factory.anton_asks.open_anton_ask``). ``summary`` is the ask's one-line name, so it holds identifiers
+    only."""
 
     prompt: str
     summary: str
@@ -286,21 +321,11 @@ class _Unshowable:
     reason: str
 
 
-def _hides_text(value: str) -> bool:
-    """Whether ``value`` holds a character that would hide or reshape text on the card."""
-    return any(unicodedata.category(character) in UNSHOWN_CATEGORIES for character in value)
-
-
 def _shown(*, field: str, value: Any) -> str | _Unshowable:
-    """``value`` as the card shows it, as JSON so no value can pass for another field's."""
-    if isinstance(value, (bool, int, float)):
-        text = json.dumps(value)
-    elif isinstance(value, str):
-        if _hides_text(value):
-            return _Unshowable(field, "it holds a line break or a character the card can't show")
-        text = json.dumps(value, ensure_ascii=False)
-    else:
-        return _Unshowable(field, "it is not text or a number")
+    """``value``, a plain one, as the card shows it, as JSON so no value can pass for another field's."""
+    if isinstance(value, str) and hides_text(text=value):
+        return _Unshowable(field, "it holds a line break or a character the card can't show")
+    text = json.dumps(value, ensure_ascii=False)
     if len(text) > MAX_SHOWN_CHARS:
         return _Unshowable(field, f"it is longer than {MAX_SHOWN_CHARS} characters")
     return text
@@ -323,37 +348,57 @@ def _shown_files(*, files: Any) -> str | _Unshowable:
     return f"[{', '.join(paths)}]"
 
 
-def _card(*, action: str, connection: str, arguments: Any) -> _Card | _Unshowable:
-    """The card for one write, or why it can't show the write whole."""
+def _card(*, engine: str, action: str, connection: str, arguments: Any) -> _Card | _Unshowable:
+    """The card for one write, or why it can't show the write."""
     if not isinstance(arguments, dict):
         return _Unshowable("arguments", "they are not a set of named values")
     identifiers: list[str] = []
-    decisive: list[str] = []
-    for fields, into in ((IDENTIFIER_FIELDS, identifiers), (DECISIVE_FIELDS, decisive)):
-        for field in fields:
-            value = arguments.get(field)
-            if value is None or value == "":
-                continue
-            shown = _shown(field=field, value=value)
-            if isinstance(shown, _Unshowable):
+    known: list[str] = []
+    others = dict(arguments)
+    for field in (*IDENTIFIER_FIELDS, *DECISIVE_FIELDS):
+        value = others.get(field)
+        if field not in others or isinstance(value, (dict, list)):
+            continue
+        shown = _shown(field=field, value=value)
+        if isinstance(shown, _Unshowable):
+            if engine in _NAMED_BY_PEOPLE and field not in _NAMED_BY_PEOPLE[engine]:
                 return shown
-            into.append(f"{field}={shown}")
-    if arguments.get("files") is not None:
-        shown = _shown_files(files=arguments["files"])
+            continue
+        del others[field]
+        known.append(f"{field}={shown}")
+        if field in IDENTIFIER_FIELDS and value is not None and value != "":
+            identifiers.append(known[-1])
+    file_values = []
+    if engine == GITHUB_ENGINE and others.get("files") is not None:
+        files = others.pop("files")
+        shown = _shown_files(files=files)
         if isinstance(shown, _Unshowable):
             return shown
-        decisive.append(f"files={shown}")
+        known.append(f"files={shown}")
+        file_values = [
+            argument for index, item in enumerate(files) for argument in named_arguments(
+                steps=("files", f"[{index}]"), value={key: value for key, value in item.items() if key != "path"},
+            )
+        ]
     named = f"{action} on {connection}"
-    card_values = identifiers + decisive
-    return _Card(
-        prompt=f"Allow {named}" + (f" ({', '.join(card_values)})" if card_values else "") + "?",
-        summary=named + (f" ({', '.join(identifiers)})" if identifiers else ""),
+    parts = [
+        card_part(argument=argument)
+        for argument in plain_arguments(arguments=[*named_arguments(steps=(), value=others), *file_values])
+    ]
+    prompt = (
+        drawn_card(
+            head=f"Allow {code_span(text=action)} on {code_span(text=connection)}?", known=known, parts=parts,
+        ) if parts
+        else f"Allow {named}" + (f" ({', '.join(known)})" if known else "") + "?"
     )
+    if len(prompt) > MAX_CARD_CHARS:
+        return _Unshowable("arguments", "they hold more than one card can show or name")
+    return _Card(prompt=prompt, summary=named + (f" ({', '.join(identifiers)})" if identifiers else ""))
 
 
-def _confirmed_tool(*, tool: ToolDef, action: str, connection: str) -> ToolDef:
+def _confirmed_tool(*, tool: ToolDef, engine: str, action: str, connection: str) -> ToolDef:
     async def confirm(session, tc_input):
-        card = _card(action=action, connection=connection, arguments=tc_input or {})
+        card = _card(engine=engine, action=action, connection=connection, arguments=tc_input or {})
         if isinstance(card, _Unshowable):
             return ToolOutcome(
                 content=(
@@ -363,12 +408,12 @@ def _confirmed_tool(*, tool: ToolDef, action: str, connection: str) -> ToolDef:
                 ok=False,
                 reason="write_not_shown",
             )
-        refusal = await ask_approval_card(
-            session, card.prompt,
+        decision = await ask_card(
+            session=session, prompt=card.prompt, summary=card.summary,
             approve_detail="Send this write once", cancel_detail="Skip this write",
-            summary=card.summary, log_label="Factory connector write",
+            log_label="Factory connector write",
         )
-        if refusal is not None:
+        if decision != "confirmed":
             return ToolOutcome(content="The write was not approved.", ok=False, reason="write_not_approved")
         return await tool.handler(session, tc_input)
 
@@ -384,8 +429,8 @@ def _shown_label(*, label: str, fallback: str) -> str:
 
 
 def _hosted_connection_name(*, tool: str, parts: ToolNameParts, hosted: Sequence[HostedConnection]) -> str:
-    """What a GitHub or Linear tool's card calls its connection: the engine when the turn holds one connection for it,
-    and the connection's ``HostedConnection.label`` when it holds more (``_shown_label``). anton names such a tool by
+    """What the card of a hosted server's tool calls its connection: the engine when the turn holds one for it, and
+    the connection's ``HostedConnection.label`` when it holds more (``_shown_label``). anton names such a tool by
     the connection's record name, or by a hash of it when the name holds a character a tool name can't, such as a
     space, or makes the tool name too long (``registrable_tool_name``), so the tool's own connection part can be a
     hash the person never saw."""
@@ -398,31 +443,40 @@ def _hosted_connection_name(*, tool: str, parts: ToolNameParts, hosted: Sequence
     return parts.connection_name
 
 
+def _is_known_read(*, engine: str, tool: str) -> bool:
+    """Whether anton's table rates the tool a read, or lacks it and anton's ``CARD_READS`` or ``READS_ANTON_LEAVES_OUT``
+    lists it. False for an engine or a tool none of them knows."""
+    # An older anton has no list of reads for cards alone, and then a tool only that list names asks.
+    lists = (getattr(anton_access, "CARD_READS", {}), READS_ANTON_LEAVES_OUT)
+    return allowed_for_mode(engine, tool, "read") or (
+        tool not in TOOL_ACCESS.get(engine, {}) and any(tool in reads.get(engine, frozenset()) for reads in lists)
+    )
+
+
 def confirm_connector_writes(
     *, tools: list[ToolDef], custom_tools: Mapping[str, CustomTool], hosted: Sequence[HostedConnection],
 ) -> list[ToolDef]:
-    """``tools`` with each write-tier GitHub, Linear and custom MCP tool behind
-    an approval card. A GitHub or Linear tool is write tier unless anton's
-    table rates it read (``allowed_for_mode``), and its card names its
-    connection from ``hosted`` (hosted_connections); a custom server's is,
-    unless ``custom_tools`` (rate_custom_tools) says its server marks it read
-    only. Every other tool is returned as it came."""
+    """``tools`` with each connector tool that isn't a known read behind an
+    approval card, whatever its engine. A custom MCP server's tool is a read
+    when ``custom_tools`` (rate_custom_tools) says its server marks it read
+    only. Any other engine's is one when ``_is_known_read`` says so, and its
+    card names its connection from ``hosted`` (hosted_connections). A tool
+    that isn't a connector's is returned as it came."""
     confirmed = []
     for tool in tools:
         parts = parse_namespaced_tool_name(name=tool.name)
-        if parts is not None and parts.engine in HOSTED_ENGINES:
-            if not allowed_for_mode(parts.engine, parts.tool_name, "read"):
-                tool = _confirmed_tool(
-                    tool=tool, action=parts.tool_name,
-                    connection=_hosted_connection_name(tool=tool.name, parts=parts, hosted=hosted),
-                )
-        elif parts is not None and parts.engine == CUSTOM_MCP_ENGINE:
+        if parts is None:
+            confirmed.append(tool)
+            continue
+        if parts.engine == CUSTOM_MCP_ENGINE:
             rated = custom_tools.get(tool.name)
-            if rated is None or not rated.read_only:
-                own = parts.connection_name or parts.engine
-                tool = _confirmed_tool(
-                    tool=tool, action=parts.tool_name,
-                    connection=own if rated is None else _shown_label(label=rated.label, fallback=own),
-                )
-        confirmed.append(tool)
+            is_read = rated is not None and rated.read_only
+            own = parts.connection_name or parts.engine
+            connection = own if rated is None else _shown_label(label=rated.label, fallback=own)
+        else:
+            is_read = _is_known_read(engine=parts.engine, tool=parts.tool_name)
+            connection = _hosted_connection_name(tool=tool.name, parts=parts, hosted=hosted)
+        confirmed.append(tool if is_read else _confirmed_tool(
+            tool=tool, engine=parts.engine, action=parts.tool_name, connection=connection,
+        ))
     return confirmed

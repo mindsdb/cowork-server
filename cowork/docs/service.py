@@ -34,9 +34,15 @@ def render_page(folder: Path, doc: Doc) -> None:
     write_html(folder, doc)
 
 
-def refresh_page(folder: Path, *, give_up: Callable[[], bool] | None = None) -> None:
-    """Re-render the page from the doc as it is now. ``give_up`` ends the wait for the doc's lock file early."""
-    with_doc(folder, lambda doc: render_page(folder, doc), give_up=give_up)
+def refresh_page(folder: Path, *, give_up: Callable[[], bool] | None = None) -> str:
+    """Re-render the page from the doc as it is now, and answer that doc file's digest. ``give_up`` ends the wait for
+    the doc's lock file early."""
+
+    def render(doc: Doc, state: State) -> str:
+        render_page(folder, doc)
+        return state.hash
+
+    return with_doc(folder, render, give_up=give_up)
 
 
 def create_doc(

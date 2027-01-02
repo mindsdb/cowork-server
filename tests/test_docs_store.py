@@ -173,7 +173,7 @@ def test_a_write_made_while_holding_the_doc_takes_its_lock_file_once(made):
     lock_file = made.folder / ".revisions" / ".lock"
     with doc_lock(made.folder):
         assert lock_file.is_file()
-        with_doc(made.folder, lambda doc: None)
+        with_doc(made.folder, lambda doc, state: None)
         _edit(made.folder, "Nested.", by="user")
         assert lock_file.is_file()
     assert not lock_file.exists()

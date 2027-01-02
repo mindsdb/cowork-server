@@ -57,6 +57,7 @@ from cowork.common.paths import (
     pinned_dir,
     read_bounded,
 )
+from cowork.services import app_written
 from cowork.services.artifact_identity import _write_metadata
 from cowork.services.artifact_journal import (
     read_journal_file,
@@ -109,6 +110,8 @@ LOG_BUDGET_S = 1.0
 LAG_WAIT_S = 1.0
 MAX_DOC_BYTES = 8 * 1024 * 1024
 _MAX_DOC_MB = MAX_DOC_BYTES // (1024 * 1024)
+# More than the page of the largest doc takes, its text escaped.
+_MAX_PAGE_BYTES = 8 * MAX_DOC_BYTES
 _MAX_METADATA_BYTES = 1024 * 1024
 
 _locks: dict[str, _DocLock] = {}
@@ -130,7 +133,8 @@ class Write(NamedTuple):
     write. A result's "changes" is what the log records of it; without one the docs are
     compared. ``turn`` names the agent reply it is part of. ``own_version``: a version
     of its own (a restore), kept with these fields. ``client_id`` and ``seq`` are its
-    client's name and number for it."""
+    client's name and number for it. ``waits``: a shared page doesn't follow this write
+    by itself, and waits for the person's next publish."""
 
     change: Callable[[Doc, Trail], tuple[Doc, Any]]
     by: str
@@ -139,6 +143,7 @@ class Write(NamedTuple):
     own_version: dict[str, Any] | None = None
     client_id: str | None = None
     seq: int | None = None
+    waits: bool = False
 
 
 class Wrote(NamedTuple):
@@ -433,12 +438,23 @@ def load_doc(folder: Path) -> Doc:
     return read_doc(folder)[0]
 
 
+def doc_digest(folder: Path) -> str:
+    """The doc file's digest as ``app_written`` keeps it, the same as ``State.hash``."""
+    return file_hash(_read_bytes(folder, missing=DocError("no_doc", "this doc no longer exists.")))
+
+
 def _encode(doc: Doc) -> bytes:
     payload = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > MAX_DOC_BYTES:
         raise DocError("too_big", f"the doc would exceed {_MAX_DOC_MB} MB; move bulky data to its own tab "
                        "or a dataset artifact.")
     return payload
+
+
+def check_writable(doc: Doc) -> bytes:
+    """``doc`` as its file holds it. Refuses a change that would write a doc that no longer loads or is too big."""
+    normalize_doc(doc)
+    return _encode(doc)
 
 
 # ---------------------------------------------------------------- history
@@ -646,11 +662,14 @@ def write_html(folder: Path, doc: Doc) -> None:
     A page that already shows the doc is left alone: a card's date is its files'."""
     try:
         page = doc_html(doc).encode("utf-8")
-        if not page_is_behind(folder) and _page_bytes(folder, len(page)) == page:
-            return
-        write_child(folder, DOC_HTML, page)
+        if page_is_behind(folder) or _page_bytes(folder, len(page)) != page:
+            write_child(folder, DOC_HTML, page)
+        rendered = app_written.digest(page)
     except Exception:  # noqa: BLE001 - a page that failed to render must not fail the edit
         logger.warning("could not render %s", folder / DOC_HTML, exc_info=True)
+        # What is at the page's name now can be anyone's.
+        rendered = app_written.WAITS
+    app_written.record(folder, {app_written.PAGE_PART: rendered})
 
 
 def _page_bytes(folder: Path, most: int) -> bytes | None:
@@ -659,6 +678,12 @@ def _page_bytes(folder: Path, most: int) -> bytes | None:
             return read_child(d, DOC_HTML, max_bytes=most)
     except (DocError, OSError):
         return None
+
+
+def page_digest(folder: Path) -> str:
+    """The digest of doc.html as ``app_written`` keeps it, "" when it can't be read."""
+    page = _page_bytes(folder, _MAX_PAGE_BYTES)
+    return "" if page is None else app_written.digest(page)
 
 
 def page_is_behind(folder: Path) -> bool:
@@ -679,9 +704,9 @@ def _sync_card_title(folder: Path, title: str) -> None:
     title read, to the doc's title. A link at ``metadata.json`` is left as it is."""
     try:
         with doc_subfolder(folder) as d:
-            if _meta_in(d).get("name") == title:
-                return
-            _write_metadata(d, read_metadata(d).with_value("name", title))
+            if _meta_in(d).get("name") != title:
+                _write_metadata(d, read_metadata(d).with_value("name", title))
+        app_written.record(folder, {app_written.NAME_PART: app_written.digest(title.encode())})
     except FileNotFoundError:
         return  # no metadata, no card to rename
     except (OSError, ValueError, DocError) as exc:
@@ -698,11 +723,11 @@ def doc_lock(folder: Path) -> _DocLock:
     return _lock_for(folder)
 
 
-def with_doc(folder: Path, fn: Callable[[Doc], T], *, give_up: Callable[[], bool] | None = None) -> T:
-    """``fn`` of the doc as it is now, under the doc's lock, so no write lands in between.
-    ``give_up`` ends the wait for the lock file early."""
+def with_doc(folder: Path, fn: Callable[[Doc, State], T], *, give_up: Callable[[], bool] | None = None) -> T:
+    """``fn`` of the doc as it is now and which state of the file it is, under the doc's
+    lock, so no write lands in between. ``give_up`` ends the wait for the lock file early."""
     with doc_lock(folder).unless(give_up):
-        return fn(load_doc(folder))
+        return fn(*read_doc(folder))
 
 
 def _apply_one(current: Doc, write: Write, trail: Trail, session: _Session, folder: Path) -> tuple[Wrote, bytes | None]:
@@ -712,8 +737,7 @@ def _apply_one(current: Doc, write: Write, trail: Trail, session: _Session, fold
     if new_doc is current:
         return Wrote(current, current, result), None
     new_doc["updated_at"] = now_iso()
-    normalize_doc(new_doc)  # refuses a change that would write a doc that no longer loads
-    payload = _encode(new_doc)
+    payload = check_writable(new_doc)
     try:
         session.record(current, write)
     except OSError as exc:
@@ -843,7 +867,19 @@ def mutate_batch(
         if payload is None:
             return out
         still_ours()
+        waits = any(
+            write.waits for write, wrote in zip(writes, out, strict=False)
+            if isinstance(wrote, Wrote) and wrote.doc is not wrote.before
+        )
+        written_now = file_hash(payload)
+        # A file the app didn't write holds text nobody was asked about, and it goes on in what is written now.
+        held = waits or app_written.state(folder, app_written.DOC_PART, state.hash) == "changed"
+        digests = {app_written.DOC_PART: app_written.WAITS if held else written_now}
+        if not waits and app_written.state(folder, app_written.SENDING_PART, state.hash) == "ours":
+            # On top of the doc a publish sends, whose text is no longer unasked once the page is out.
+            digests[app_written.SENDING_PART] = written_now
         write_child(folder, name, payload)
+        app_written.record(folder, digests)
         if not lock.held():
             # Another replica took the lock over: the history and the page are its now.
             logger.warning("doc lock lost during the write", extra={
@@ -851,7 +887,7 @@ def mutate_batch(
                 "duration_ms": int((time.monotonic() - started) * 1000)})
             return out
         if timed is not None and trail.readable:
-            _log_batch(folder, timed, state, State(current["rev"], file_hash(payload)), trail.added, clear=clear)
+            _log_batch(folder, timed, state, State(current["rev"], written_now), trail.added, clear=clear)
         try:
             session.save()
         except Exception:  # noqa: BLE001 - history is a safety net; the edits are saved
@@ -893,8 +929,13 @@ def create_doc_folder(artifacts_dir: Path, *, title: str, description: str, doc:
     # No lock: nothing else knows this folder until this returns.
     stamp = now_iso()
     written = {**doc, "id": artifact.id, "created_at": doc.get("created_at") or stamp, "updated_at": stamp}
+    payload = _encode(written)
     try:
-        write_child(folder, DOC_FILENAME, _encode(written))
+        write_child(folder, DOC_FILENAME, payload)
+        app_written.record(folder, {
+            app_written.DOC_PART: file_hash(payload), app_written.NAME_PART: app_written.digest(artifact.name.encode()),
+            app_written.SHARING_PART: app_written.NOT_SHARED,
+        })
     except BaseException:
         # A folder with no doc in it would sit in the library as a broken artifact.
         _remove_folder(Path(artifacts_dir), artifact.slug)

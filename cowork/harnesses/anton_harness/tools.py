@@ -24,7 +24,8 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 import uuid
@@ -56,9 +57,11 @@ from cowork.services.connectors.specs._registry import (
 
 
 if TYPE_CHECKING:
+    from cowork.harnesses.anton_harness.confirm_card import Decision
     from cowork.schemas.artifact_access import ArtifactAccessRequest
     from cowork.services.datasource_approval import DatasourceKey
     from cowork.services.publish import DatasourceApprovalRequired
+    from cowork.services.publish_approval import PublishApproval, PublishAsk
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -81,6 +84,7 @@ def _publish_artifact(
     raw_path: str,
     access: ArtifactAccessRequest | None = None,
     approved_datasources: frozenset[DatasourceKey] | None = None,
+    approval: PublishApproval | None = None,
 ) -> dict:
     """Desktop publish for the agent's own `publish_or_preview` tool.
 
@@ -97,7 +101,7 @@ def _publish_artifact(
     return publish_artifact(
         artifact, artifacts_base=artifacts_base,
         api_key=api_key, publish_url=publish_url, access=access, scope=scope,
-        approved_datasources=approved_datasources,
+        approved_datasources=approved_datasources, approval=approval,
     )
 
 
@@ -304,6 +308,17 @@ _DATASOURCES_NOT_APPROVED = {
 }
 
 
+#: Why a publish that asked first wasn't made. Only a refusal differs from the
+#: connections card's answers.
+_PUBLISH_NOT_ALLOWED = {
+    **_DATASOURCES_NOT_APPROVED,
+    "cancelled": (
+        "PUBLISH FAILED: The user didn't allow this publish, so nothing was published. "
+        "Don't publish it another way; ask what they'd like to change."
+    ),
+}
+
+
 def _card_artifact_name(exc: DatasourceApprovalRequired, file_path: Path) -> str:
     """The artifact the card names: the published folder the server resolved,
     else the folder of the path the tool resolved, never the agent's `title`.
@@ -328,7 +343,11 @@ async def _confirm_datasources(session: Any, artifact_name: str, pending: list[d
     )
 
 
-async def _cowork_publish_or_preview(session: Any, tc_input: dict):
+#: Shows the person what a publish would do and returns their decision.
+AskToPublish = Callable[["PublishAsk"], Awaitable["Decision"]]
+
+
+async def _cowork_publish_or_preview(session: Any, tc_input: dict, *, ask: AskToPublish | None = None):
     """Server-side equivalent of anton.tools.handle_publish_or_preview.
 
     Mirrors the same `action` semantics:
@@ -337,6 +356,10 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
         and publish buttons there. We don't open a browser here.
       - 'publish' → call anton.publisher.publish directly, persist the
         result in `<output_dir>/.published.json`, return the view URL.
+
+    With `ask`, a publish that someone other than the user could open, or
+    that sends a connection's credentials for the first time, goes out only
+    once `ask` answers "confirmed" to it. It asks once for both.
     """
     raw_path = tc_input.get("file_path", "")
     title = tc_input.get("title", "Dashboard")
@@ -483,19 +506,35 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
         AccessChoiceRequired,
         DatasourceApprovalRequired,
         PageNotPublishable,
+        PublishApprovalRequired,
         PublishOwnedByOtherUser,
         PublishRejected,
         PublishTooLarge,
         ShareOrgRequired,
     )
+    from cowork.services.publish_approval import PublishApproval
     from cowork.services.sharing_contract import SHARE_ORG_REQUIRED_INSTRUCTION
 
     try:
         # A thread of its own: a Markdown page renders in the conversion
         # process, for up to its 30 s, and the upload blocks too. This handler
         # runs on the server's event loop.
+        publish = partial(asyncio.to_thread, _publish_artifact, abs_path, access=access)
         try:
-            result = await asyncio.to_thread(_publish_artifact, abs_path, access=access)
+            result = await (publish() if ask is None else publish(approval=PublishApproval()))
+        except PublishApprovalRequired as exc:
+            answer = await ask(exc.ask)
+            if answer != "confirmed":
+                reason = "publish_approval_declined" if answer == "cancelled" else f"publish_approval_{answer}"
+                return _fail(_PUBLISH_NOT_ALLOWED[answer], reason=reason)
+            try:
+                result = await publish(approval=PublishApproval(allowed=exc.ask))
+            except PublishApprovalRequired:
+                return _fail(
+                    "PUBLISH FAILED: Who can open it, its name, its files or its connections changed while the user "
+                    "was deciding, so nothing was published. Tell the user, and publish again only if they ask.",
+                    reason="publish_approval_changed",
+                )
         except DatasourceApprovalRequired as exc:
             answer = await _confirm_datasources(session, _card_artifact_name(exc, file_path), exc.pending)
             if answer != "confirmed":
@@ -503,9 +542,7 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
                 return _fail(_DATASOURCES_NOT_APPROVED[answer], reason=reason)
             approved = frozenset(DatasourceKey(item["engine"], item["name"]) for item in exc.pending)
             try:
-                result = await asyncio.to_thread(
-                    _publish_artifact, abs_path, access=access, approved_datasources=approved
-                )
+                result = await publish(approved_datasources=approved)
             except DatasourceApprovalRequired:
                 return _fail(
                     "PUBLISH FAILED: The app's connections changed while the user was deciding, so "
@@ -632,7 +669,16 @@ async def _cowork_publish_or_preview(session: Any, tc_input: dict):
     )
 
 
-def build_cowork_publish_tool():
+#: What the publish tool of a Factory agent's turn adds: every publish someone
+#: else could open waits for a card.
+ASK_FIRST_PUBLISH_RULE = (
+    "- In this chat, publishing something that anyone besides the user can open, or that uploads a\n"
+    "  connection's credentials, shows the user a card first. Call the tool as usual and it waits for\n"
+    "  their answer. If they don't allow it, don't publish or share it another way.\n"
+)
+
+
+def build_cowork_publish_tool(*, ask_first: bool = False):
     """Construct a ToolDef matching anton's PUBLISH_TOOL schema, but
     with the cowork-aware handler. Lazy-imports anton.tools so callers
     can build the session config without paying the import cost twice.
@@ -647,6 +693,10 @@ def build_cowork_publish_tool():
     token, on either kind of host, the prompt also says a first publish
     must name its access. In MindsHub mode with websites on, the prompt
     also says websites are turned on only in the Share panel.
+
+    `ask_first` is for a Factory agent's turn: a publish that someone other
+    than the user could open waits for the person's answer on a card
+    (publish_card), and the prompt says so.
     """
     from anton.tools import PUBLISH_TOOL
     from anton.core.tools.tool_defs import ToolDef
@@ -660,11 +710,20 @@ def build_cowork_publish_tool():
         prompt += FIRST_PUBLISH_ACCESS_RULE
     if _websites_offered():
         prompt += WEBSITE_PUBLISH_PROMPT
+    handler = _cowork_publish_or_preview
+    if ask_first:
+        from cowork.harnesses.anton_harness.publish_card import ask_to_publish
+
+        prompt += ASK_FIRST_PUBLISH_RULE
+
+        async def handler(session: Any, tc_input: dict):
+            return await _cowork_publish_or_preview(session, tc_input, ask=partial(ask_to_publish, session))
+
     return ToolDef(
         name=PUBLISH_TOOL.name,
         description=SELF_HOSTED_PUBLISH_DESCRIPTION if self_hosted else COWORK_PUBLISH_DESCRIPTION,
         input_schema=PUBLISH_TOOL.input_schema,
-        handler=_cowork_publish_or_preview,
+        handler=handler,
         prompt=prompt,
     )
 

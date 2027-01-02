@@ -40,10 +40,13 @@ from cowork.docs.prompt import (
     DOC_SKILL_LABEL,
     REMOTE_DOC_PROMPT,
 )
+from cowork.docs.ops import apply_ops
+from cowork.docs.rebase import Trail
 from cowork.docs.service import announce_doc, announce_in_chat, create_doc, ops_change
-from cowork.docs.store import NewDoc, find_doc_folder, list_doc_folders, load_doc
+from cowork.docs.store import NewDoc, check_writable, find_doc_folder, list_doc_folders, load_doc
 from cowork.docs.writer import Edit, submit
 from cowork.services.artifacts import card_for_folder
+from cowork.services.publish_approval import PublishApproval
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +70,41 @@ READ_LIMIT_BYTES = 64 * 1024
 MAX_READ_BYTES = 1024 * 1024
 
 T = TypeVar("T")
+Change = Callable[[Doc, Trail], tuple[Doc, Any]]
 EmitStep = Callable[[str], Awaitable[None]]
 OnWritten = Callable[[str, str], None]
 RunInThread = Callable[[Callable[[], T]], Awaitable[T]]
+
+
+@dataclass(frozen=True)
+class EditAsk:
+    """An edit of a shared doc, for the person to allow."""
+
+    title: str
+    #: What the agent asked for: its ops, and the tab for the ones that name none.
+    arguments: dict[str, Any]
+    #: The titles of the tabs the edit deletes, and the first words of each block it takes out, moves or rewrites, by id.
+    tabs: dict[str, str]
+    blocks: dict[str, str]
+    sharing: republish.Sharing
+    #: What the edit changes (``_landing``), which is compared again once the person allowed it.
+    landing: list[Any]
+
+
+# Asks the person to allow an edit of a shared doc. Answers "confirmed", or a key of _EDIT_NOT_ALLOWED.
+AskToEdit = Callable[[EditAsk], Awaitable[str]]
+
+_EDIT_NOT_ALLOWED = {
+    "cancelled": (
+        "The user didn't allow this edit to a shared doc, so the doc wasn't changed. "
+        "Don't edit it another way; ask what they'd like to change."
+    ),
+    "timeout": "This doc is shared and the user didn't answer in time, so the doc wasn't changed.",
+    "unavailable": (
+        "This doc is shared and confirmation isn't available in this conversation, so the doc wasn't changed."
+    ),
+    "error": "This doc is shared and the confirmation card failed, so the doc wasn't changed.",
+}
 
 
 @dataclass(frozen=True)
@@ -147,7 +182,7 @@ class DocToolContext:
 
 def _refusal(err: DocError, doc: Doc | None = None) -> DocToolResult:
     lines = [f"Refused ({err.code}): {err.message}"]
-    if err.code == "stale" and doc is not None:
+    if err.code == "stale" and doc is not None and err.detail.get("ids"):
         # Show the block as it stands, so the next call can build on it.
         lines.append("It now reads:\n" + render.changed_lines(doc, {t["id"]: err.detail.get("ids", []) for t in doc["tabs"]}))
     for key in ("tabs", "columns", "ids", "rows"):
@@ -311,6 +346,49 @@ def _edit_report(before: Doc, doc: Doc, result: dict[str, Any], ops: list[Any]) 
     return "\n".join(lines) + _pending_note(doc)
 
 
+def _landing(before: Doc, after: Doc, result: dict[str, Any]) -> list[Any]:
+    """The tab and the blocks of ``before`` that each op of an edit works on, and what those blocks say ``after`` it.
+    What the edit itself makes is left out: it gets another id each time."""
+    tabs = {t["id"] for t in before["tabs"]}
+    had = {b["id"] for t in before["tabs"] for b in t["blocks"]}
+    says = {b["id"]: block_text_for_search(b) for t in after["tabs"] for b in t["blocks"]}
+    return [
+        [r.get("tab") if r.get("tab") in tabs else None,
+         *([(i, says.get(i)) for i in r.get(part, []) if i in had] for part in ("deleted", "replaced", "ids"))]
+        for r in result["results"]
+    ]
+
+
+def _only_as_shown(change: Change, landing: list[Any]) -> Change:
+    """``change``, refused when it would work on another tab or block than ``landing``, which the person allowed. Its
+    ops find a block by its words and a tab by its place, and the person can have changed both since."""
+    def checked(current: Doc, trail: Trail) -> tuple[Doc, Any]:
+        new, result = change(current, trail)
+        if _landing(current, new, result) != landing:
+            raise DocError("stale", "the doc changed while the user decided, and this edit would now change something "
+                                    "other than what their card showed, so the doc wasn't changed. Read the doc again "
+                                    "and resend the edit with the ids of its tab and blocks.")
+        return new, result
+
+    return checked
+
+
+def _edit_ask(before: Doc, after: Doc, result: dict[str, Any], *, arguments: dict[str, Any],
+              sharing: republish.Sharing) -> EditAsk:
+    """What an edit that makes ``before`` into ``after``, and whose ops answered ``result``, shows the person."""
+    results = result["results"]
+    deleted_tabs = {r["tab"] for r in results if r.get("deleted_tab")}
+    ids = {i for r in results for part in ("deleted", "replaced", "ids") for i in r.get(part, [])}
+    return EditAsk(
+        title=before["title"], arguments=arguments, sharing=sharing, landing=_landing(before, after, result),
+        tabs={t["id"]: t["title"] for t in before["tabs"] if t["id"] in deleted_tabs},
+        blocks={
+            b["id"]: render.clip(block_text_for_search(b)) or f"({b['type']})"
+            for t in before["tabs"] for b in t["blocks"] if b["id"] in ids or t["id"] in deleted_tabs
+        },
+    )
+
+
 def _open_doc(artifacts_dir: Path, ref: str) -> tuple[Path, Doc]:
     folder = find_doc_folder(artifacts_dir, ref)
     return folder, load_doc(folder)
@@ -318,7 +396,7 @@ def _open_doc(artifacts_dir: Path, ref: str) -> tuple[Path, Doc]:
 
 
 async def _create(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                  on_written: OnWritten | None) -> DocToolResult:
+                  on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     await emit_step(f"Creating doc “{render.clip(tc_input.get('title') or 'Untitled')}”")
 
     def create() -> tuple[NewDoc, dict[str, Any] | None, str]:
@@ -351,13 +429,15 @@ async def _create(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, a
     announce_doc(made.folder, made.doc, by="agent")
     if ctx.conversation_id:
         announce_in_chat(ctx.conversation_id, made.doc, by="agent", created=True, card=card)
+    # Nobody was asked about a new doc, which isn't shared.
     republish.schedule(made.folder, scope=current_settings_scope() or LOCAL_SCOPE,
-                       project_id=ctx.project_id, artifact_id=made.artifact_id)
+                       project_id=ctx.project_id, artifact_id=made.artifact_id,
+                       approval=PublishApproval() if ask_to_edit is not None else None)
     return DocToolResult(text, touched_slug=made.slug)
 
 
 async def _read(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     try:
         _folder, doc = await ctx.run_in_thread(partial(_open_doc, artifacts_dir, str(tc_input.get("doc") or "")))
     except DocError as err:
@@ -388,7 +468,7 @@ async def _read(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
 
 
 async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     try:
         if_rev = _if_rev(tc_input.get("if_rev"))
         folder, before = await ctx.run_in_thread(partial(_open_doc, artifacts_dir, str(tc_input.get("doc") or "")))
@@ -397,21 +477,56 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
         return _refusal(err)
     ops = tc_input.get("ops")
     await emit_step(edit_label(ops, before["title"]))
+    scope = current_settings_scope() or LOCAL_SCOPE
+    tab = tc_input.get("tab")
 
-    def prepare() -> list[dict[str, Any]]:
+    def prepare() -> tuple[list[dict[str, Any]], dict[str, bytes], republish.Sharing | None, EditAsk | None]:
         if ctx.owner_check is not None:
             ctx.owner_check(folder)
-        local_ops, images = localize_images(ops, ctx.may_use_image, reader=ctx.image_reader)
+        # The edit republishes a shared doc's page by itself, so the person is
+        # asked before the doc changes.
+        sharing = republish.sharing_now(folder, scope=scope) if ask_to_edit is not None else None
+        local_ops, images = localize_images(
+            ops, ctx.may_use_image, reader=ctx.image_reader,
+            # The page doesn't follow a picture that is new beside the doc, so the edit brings its own copy of it.
+            beside=folder if sharing is not None and sharing.shared else None,
+        )
+        if sharing is None or not sharing.edit_needs_card:
+            return local_ops, images, sharing, None
+        # On a copy, so an edit that can't be made is refused before the person is asked.
+        after, result = apply_ops(before, local_ops, tab=tab, by="agent", if_rev=if_rev)
+        check_writable(after)
+        arguments = {"ops": ops} if tab is None else {"tab": tab, "ops": ops}
+        return local_ops, images, sharing, _edit_ask(before, after, result, arguments=arguments, sharing=sharing)
+
+    def settle() -> bool:
+        """Whether the doc's shared page then waits for the person's next publish."""
+        waits = False
+        if sharing is not None:
+            now = republish.sharing_now(folder, scope=scope)
+            if not sharing.still_holds(now=now):
+                raise DocError("sharing_changed", "Who can open this doc changed since the user was asked, so the doc "
+                                                  "wasn't changed. Call edit_doc again.")
+            waits = sharing.waits or now.waits
         write_images(folder, images)
-        return local_ops
+        return waits
 
     try:
-        local_ops = await ctx.run_in_thread(prepare)
+        local_ops, images, sharing, ask = await ctx.run_in_thread(prepare)
+        if ask is not None:
+            if (answer := await ask_to_edit(ask)) != "confirmed":
+                return _refusal(DocError("not_allowed", _EDIT_NOT_ALLOWED[answer]))
+            # The card showed each block as it was at this rev, so one written since is refused as stale.
+            if_rev = min(if_rev or before["rev"], before["rev"])
+        waits = await ctx.run_in_thread(settle)
+        change = ops_change(local_ops, tab=tab, by="agent", if_rev=if_rev)
+        if ask is not None:
+            change = _only_as_shown(change, ask.landing)
         # Awaited with no worker thread held: the writer needs one to write.
         written = await submit(folder, Edit(
-            ops_change(local_ops, tab=tc_input.get("tab"), by="agent", if_rev=if_rev), by="agent",
-            scope=current_settings_scope() or LOCAL_SCOPE, turn=ctx.turn, conversation_id=ctx.conversation_id,
-            project_id=ctx.project_id,
+            change, by="agent",
+            scope=scope, turn=ctx.turn, conversation_id=ctx.conversation_id, project_id=ctx.project_id,
+            approval=sharing.approval if sharing is not None else None, waits=waits,
             on_written=partial(on_written, folder.name, "edit_doc") if on_written is not None else None,
         ))
     except DocError as err:
@@ -424,11 +539,13 @@ async def _edit(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, art
         return _refusal(err, current)
     # Against the doc the ops replaced, not the one read above: the person may have written since.
     text = await ctx.run_in_thread(partial(_edit_report, written.before, written.doc, written.result or {}, ops))
+    if waits:
+        text += "\nThe doc's shared page doesn't show this edit until the user publishes the doc again."
     return DocToolResult(text, touched_slug=folder.name)
 
 
 async def _list(ctx: DocToolContext, tc_input: dict, emit_step: EmitStep, *, artifacts_dir: Path,
-                on_written: OnWritten | None) -> DocToolResult:
+                on_written: OnWritten | None, ask_to_edit: AskToEdit | None) -> DocToolResult:
     await emit_step("Looking for docs")
     docs = await ctx.run_in_thread(partial(list_doc_folders, artifacts_dir))
     if not docs:
@@ -451,12 +568,15 @@ async def run_doc_tool(
     *,
     artifacts_dir: Path | None = None,
     on_written: OnWritten | None = None,
+    ask_to_edit: AskToEdit | None = None,
 ) -> DocToolResult:
     """Run one doc tool call. ``emit_step`` gets the label the chat shows for it,
     before the work; ``on_written`` runs in the worker thread right after a
     write, so whatever must follow the write happens even when the caller's
     task is cancelled (the thread runs on). ``artifacts_dir`` defaults to
-    ``ctx.artifacts_base``. A refused call answers ``Refused (<code>): …``."""
+    ``ctx.artifacts_base``. With ``ask_to_edit``, a Factory agent's turn, an
+    edit of a doc that someone other than the person can open waits for their
+    answer. A refused call answers ``Refused (<code>): …``."""
     handler = _HANDLERS.get(name)
     if handler is None:
         return DocToolResult(f"No doc tool named {name!r}; the doc tools are {', '.join(DOC_TOOL_NAMES)}.", ok=False)
@@ -466,6 +586,7 @@ async def run_doc_tool(
         emit_step,
         artifacts_dir=Path(artifacts_dir) if artifacts_dir is not None else ctx.artifacts_base,
         on_written=on_written,
+        ask_to_edit=ask_to_edit,
     )
 
 
@@ -486,6 +607,6 @@ def remote_doc_tool_specs(*, timeout_s: int = DOC_TOOL_TIMEOUT_S) -> list[dict[s
 
 
 __all__ = [
-    "DOC_TOOL_NAMES", "DOC_TOOL_SPECS", "DOC_WRITE_TOOL_NAMES", "DOC_TOOL_TIMEOUT_S", "MAX_READ_BYTES", "READ_LIMIT_BYTES", "TOO_BIG_TEXT", "DocToolContext", "DocToolResult",
+    "DOC_TOOL_NAMES", "DOC_TOOL_SPECS", "DOC_WRITE_TOOL_NAMES", "DOC_TOOL_TIMEOUT_S", "MAX_READ_BYTES", "READ_LIMIT_BYTES", "TOO_BIG_TEXT", "AskToEdit", "DocToolContext", "DocToolResult",
     "EmitStep", "OnWritten", "RunInThread", "edit_label", "remote_doc_tool_specs", "run_doc_tool",
 ]

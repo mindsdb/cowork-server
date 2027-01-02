@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 
 from cowork.db.scoped import TenantScope
 from cowork.db.units import FilesystemBusy, run_efs
+from cowork.services.publish_approval import PublishApproval
 
 from . import applied, sync
 from .changelog import State, get_changelog
@@ -82,6 +83,10 @@ class Edit:
     conversation_id: str | None = None
     project_id: str | None = None
     on_written: Callable[[], None] | None = None
+    # What a person allowed the republish that follows a Factory agent's edit to do.
+    approval: PublishApproval | None = None
+    # What ``store.Write`` takes: the shared page waits for the person's next publish.
+    waits: bool = False
 
 
 class Written(NamedTuple):
@@ -334,7 +339,7 @@ class DocWriter:
 
     def _write_in_thread(self, batch: list[_Queued]) -> list[Wrote | Exception]:
         writes = [Write(_once(q.edit), q.edit.by, q.edit.turn, q.edit.scope.user_id, q.edit.own_version,
-                        q.edit.client_id, q.edit.seq)
+                        q.edit.client_id, q.edit.seq, q.edit.waits)
                   for q in batch]
         return mutate_batch(self._folder, writes, budget_s=BATCH_BUDGET_S, give_up=self._out_of_time,
                             log=get_changelog(),

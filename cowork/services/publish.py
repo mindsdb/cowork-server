@@ -18,8 +18,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import zipfile
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -39,6 +40,7 @@ from cowork.common.private_project import new_file_mode, read_the_users_file
 # tests monkeypatch `publish.get_app_settings`, so removing it because a
 # linter sees no local call breaks them. noqa keeps that from recurring.
 from cowork.common.settings.app_settings import get_app_settings  # noqa: F401
+from cowork.services import app_written
 from cowork.services.artifact_bundle import multi_file_kwargs
 
 from cowork.models.artifact_owner_choice import AccessMode
@@ -73,6 +75,7 @@ from cowork.services.datasource_approval import (
     record_approval,
     stored_approvals,
 )
+from cowork.services.publish_approval import PublishApproval, PublishAsk, PublishConnection
 from cowork.services.sharing_contract import (
     ARTIFACTS_SHARE_ORG,
     LEGACY_RULE_USER_DIR_CHARS,
@@ -97,9 +100,10 @@ from anton.core.artifacts.internal_files import REVISIONS_DIRNAME
 from anton.publish_access import access_from_owner_side
 from anton.publish_access import resolve_access as _resolve_access
 from anton.publish_access import resolve_publish_target as _anton_resolve_publish_target
+from cowork.docs.images import names_its_content
 from cowork.docs.model import DocError
 from cowork.docs.service import refresh_page
-from cowork.docs.store import DOC_HTML, is_doc_folder, is_doc_primary
+from cowork.docs.store import DOC_HTML, doc_digest, doc_file, doc_lock, is_doc_folder, is_doc_primary, page_digest
 from cowork.schemas.export_child import PublishFileRequest, PublishMarkdownRequest
 from cowork.services.artifact_metadata import WIDGET_PUBLISH_REFUSAL, is_widget
 from cowork.services.file_page import (
@@ -112,10 +116,12 @@ from cowork.services.artifacts import (
     _content_mtime,
     _load_metadata,
     _load_published_map,
+    _note_not_shared,
     _org_mode,
     PUBLISHABLE_STATIC_SUFFIXES,
     _scan_artifact_dirs,
     html_artifacts,
+    is_live_entry,
     is_non_content_path,
     resolve_artifact_path,
 )
@@ -224,6 +230,21 @@ class DatasourceApprovalRequired(_CodedRefusal):
         self.pending = pending
         self.artifact_slug = artifact_slug
         self.detail = {**self.detail, "pending": pending}
+
+
+# A publish that must ask first would do something the person hasn't allowed.
+PUBLISH_APPROVAL_REQUIRED_CODE = "publish_approval_required"
+PUBLISH_APPROVAL_REQUIRED_MESSAGE = "This publish waits for approval of who can open the page."
+
+
+class PublishApprovalRequired(_CodedRefusal):
+    """Nothing was uploaded or recorded: the publish was given a
+    PublishApproval that doesn't cover ``ask``, which is all of what it would
+    do (cowork.services.publish_approval)."""
+
+    def __init__(self, ask: PublishAsk) -> None:
+        super().__init__(409, PUBLISH_APPROVAL_REQUIRED_CODE, PUBLISH_APPROVAL_REQUIRED_MESSAGE)
+        self.ask = ask
 
 
 # A first publish that names no access, through a shared publish token: the
@@ -847,6 +868,161 @@ def _lambda_artifact_key(result: dict) -> str:
     return str(result.get("artifact_key") or "").strip()
 
 
+def shared_with(entry: dict[str, Any]) -> str:
+    """Which page an entry of `.published.json` says is live and who can open it, as a digest for ``app_written``, or
+    its NOT_SHARED for an entry with no live page. The fields are named here: anton's reader of the entry can answer
+    another one after an update."""
+    if not is_live_entry(entry):
+        return app_written.NOT_SHARED
+    access = access_from_owner_side(entry)
+    fields = [
+        entry.get("report_id"), access.get("mode"), access.get("password"),
+        sorted(str(email) for email in access.get(PUBLISHER_EMAILS_FIELD) or []),
+        bool(access.get(AudienceField.ORG_ALLOWED)), bool(access.get(PUBLISHER_OWNER_ONLY_FIELD)),
+    ]
+    return app_written.digest(json.dumps(fields).encode())
+
+
+def only_owner_can_open(entry: dict[str, Any], *, scope: TenantScope | None) -> bool:
+    """Whether republishing the page ``entry`` records would open it for the person alone, worked out without a
+    MindsHub credential. False for anything it can't tell."""
+    if (scope is not None and scope.org_mode) or uses_shared_publish_token(scope):
+        return False
+    audience = _plan_access(None, kept_access(entry, org_mode=False), entry, stored=None).audience
+    return audience is not None and audience.names_nobody
+
+
+def _bundle(publish_source: Path, *, is_fullstack: bool) -> bytes:
+    """The zip anton's publisher uploads for a page or a full-stack app."""
+    from anton.publisher import _zip_fullstack, _zip_html
+
+    if is_fullstack:
+        return _zip_fullstack(publish_source)[0]
+    return _zip_html(publish_source, **multi_file_kwargs(_zip_html))
+
+
+def _bundled_files(publish_target: Path, *, is_fullstack: bool) -> dict[str, str]:
+    """The files a publish uploads beside its page, or all of a full-stack app's, by their path in the bundle, each
+    with its digest. A page rendered from its file (Markdown, say) goes out alone. Raises what the upload would."""
+    if not is_fullstack and _renders_to_page(publish_target):
+        return {}
+    try:
+        bundle = _bundle(publish_target, is_fullstack=is_fullstack)
+    except Exception as exc:
+        if _is_bundle_refusal(exc):
+            raise PublishRejected(f"Publishing failed: {exc}") from exc
+        raise RuntimeError(f"Publishing failed: {exc}") from exc
+    with zipfile.ZipFile(io.BytesIO(bundle)) as files:
+        return {
+            name: app_written.digest(files.read(name)) for name in files.namelist()
+            if is_fullstack or name != "index.html"
+        }
+
+
+def _name_part(folder: Path) -> dict[str, str]:
+    """A doc's name, which its link shows, as ``app_written`` keeps it."""
+    from cowork.services.artifact_rename import artifact_name
+
+    return {app_written.NAME_PART: app_written.digest((artifact_name(folder) or "").encode())}
+
+
+def _file_parts(folder: Path, files: Mapping[str, str]) -> dict[str, str]:
+    """The files that go out with a doc's page, as ``app_written`` keeps them. The doc's own file is a part of its
+    own."""
+    own_file = doc_file(folder).name
+    return {f"{app_written.FILE_PART}{name}": digest for name, digest in files.items() if name != own_file}
+
+
+def _went_out_with_digests(folder: Path) -> bool:
+    """Whether the doc in *folder* is shared by a publish that kept a digest of each file it sent."""
+    return app_written.recorded(folder, app_written.SHARING_PART) not in (None, app_written.NOT_SHARED)
+
+
+def _changed_parts(folder: Path, parts: Mapping[str, str]) -> list[str]:
+    """Which of ``parts`` aren't what the app last wrote or published. A file the app has no digest of isn't either
+    once the page went out, because it came to be there since. An image under the name of its own content is the
+    exception: the doc's text already says what it holds, as for one the app stored before it kept digests."""
+    changed = []
+    for part, digest in parts.items():
+        state = app_written.state(folder, part, digest)
+        new_file = (
+            state == "unknown" and part.startswith(app_written.FILE_PART) and _went_out_with_digests(folder)
+            and not names_its_content(part.removeprefix(app_written.FILE_PART), digest)
+        )
+        if state == "changed" or new_file:
+            changed.append(part)
+    return changed
+
+
+def _refuse_changed_doc(folder: Path, *, rendered: str | None, parts: Mapping[str, str]) -> None:
+    """Raise DocChangedOutsideApp when the doc file its page was ``rendered`` from, the page itself, or one of
+    ``parts``, isn't what the app last wrote or published. A doc file that no longer loads isn't, so ``rendered`` is
+    None."""
+    changed = _changed_parts(folder, {
+        **parts, app_written.DOC_PART: rendered or "", app_written.PAGE_PART: page_digest(folder),
+    })
+    if changed or rendered is None:
+        raise DocChangedOutsideApp(
+            f"the app didn't write this itself: {', '.join(changed) or app_written.DOC_PART}"
+        )
+
+
+def doc_changed_outside_app(folder: Path) -> bool:
+    """Whether the republish after an edit of the doc in *folder* would refuse its file or a file its page shows, or a
+    page that couldn't be rendered again. The doc's name and what the page's file holds now are left out: the edit puts
+    the doc's own title back and renders the page."""
+    if app_written.recorded(folder, app_written.PAGE_PART) == app_written.WAITS:
+        return True
+    files = _bundled_files(folder / DOC_HTML, is_fullstack=False)
+    return bool(_changed_parts(folder, {**_file_parts(folder, files), app_written.DOC_PART: doc_digest(folder)}))
+
+
+def _note_sending(folder: Path, rendered: str) -> str | None:
+    """Note, under the page's publish lock, that this publish sends the page ``rendered`` from the doc file with that
+    digest, and answer the digest. A doc written since is rendered again first, so every write from here on is one on
+    top of what goes out. None when the doc can't be read now, and then nothing of it counts as sent."""
+    try:
+        with doc_lock(folder):
+            if doc_digest(folder) != rendered:
+                rendered = refresh_page(folder)
+            app_written.record(folder, {app_written.SENDING_PART: rendered})
+    except DocError as exc:
+        logger.warning("could not note what a doc's publish sends (%s)", exc.code, extra={"artifact_slug": folder.name})
+        return None
+    return rendered
+
+
+def _count_as_sent(folder: Path, sent_name: Mapping[str, str]) -> None:
+    """A doc's page is out: count the doc file it shows (``app_written.SENDING_PART``) and the name it was sent with as
+    the app's own writes. An edit made during the upload can have put the doc's title back, so a name that is the
+    app's own by now stays as it is."""
+    with doc_lock(folder):
+        sent = dict(sent_name)
+        name = _name_part(folder)
+        if app_written.state(folder, app_written.NAME_PART, name[app_written.NAME_PART]) == "ours":
+            sent |= name
+        doc = app_written.recorded(folder, app_written.SENDING_PART)
+        if doc is not None:
+            sent[app_written.DOC_PART] = doc
+        app_written.record(folder, sent)
+        app_written.drop(folder, app_written.SENDING_PART)
+
+
+def take_doc_as_it_is(folder: Path) -> None:
+    """Count a doc shared before the app kept digests as the app's own writes: its file, its name, its page's files
+    and who can open it. One made or shared since is left alone, and so is each digest the app already has: what
+    differs from it is someone else's."""
+    if app_written.recorded(folder, app_written.SHARING_PART) is not None:
+        return
+    with doc_lock(folder):
+        rendered = refresh_page(folder)
+        app_written.record_missing(folder, {
+            **_name_part(folder), **_file_parts(folder, _bundled_files(folder / DOC_HTML, is_fullstack=False)),
+            app_written.DOC_PART: rendered,
+            app_written.SHARING_PART: shared_with(_load_published_map(folder).get(DOC_HTML) or {}),
+        })
+
+
 def _write_published_map(published_json: Path, published_map: dict[str, Any]) -> None:
     """Write `.published.json` atomically.
 
@@ -958,6 +1134,10 @@ def desktop_publish_credential() -> tuple[str, str]:
 
 class DocBeingSaved(PublisherUnavailable):
     """A doc's writers kept its lock too long to render the page this would send."""
+
+
+class DocChangedOutsideApp(PublisherUnavailable):
+    """A shared doc's republish that nobody asked for would send something the app didn't write itself."""
 
 
 class PublishContext(NamedTuple):
@@ -1935,28 +2115,35 @@ class _ApprovalTarget(NamedTuple):
     scope: TenantScope | None
 
 
+def _last_publish(*, publish_target: Path, report_id: str, scope: TenantScope | None) -> dict[str, Any] | None:
+    """The newest item of this server's publish history (state.json, which
+    the agent's code can't write, unlike the entry) for the page
+    ``publish_target`` went live as under ``report_id``."""
+    artifact = str(publish_target)
+    for item in _history_for_read(scope=scope):
+        if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
+            return item
+    return None
+
+
 def _last_published_at(target: _ApprovalTarget) -> float | None:
     """When this server last published the target as the live page its
     entry names, before publishes asked for approval, from its own publish
-    history (state.json, which the agent's code can't write, unlike the
-    entry). None when the entry isn't a live page, the history no longer
-    holds that publish, or the publish already asked."""
+    history (_last_publish). None when the entry isn't a live page, the
+    history no longer holds that publish, or the publish already asked."""
     entry = target.entry
     if not isinstance(entry, dict) or entry.get("published") is False:
         return None
     report_id = entry.get("report_id")
     if not isinstance(report_id, str) or not report_id:
         return None
-    artifact = str(target.publish_target)
-    for item in _history_for_read(scope=target.scope):
-        if isinstance(item, dict) and item.get("artifact") == artifact and item.get("reportId") == report_id:
-            if item.get(_APPROVAL_CHECKED):
-                return None
-            try:
-                return datetime.fromisoformat(str(item["publishedAt"])).timestamp()
-            except (KeyError, ValueError):
-                return None
-    return None
+    item = _last_publish(publish_target=target.publish_target, report_id=report_id, scope=target.scope)
+    if item is None or item.get(_APPROVAL_CHECKED):
+        return None
+    try:
+        return datetime.fromisoformat(str(item["publishedAt"])).timestamp()
+    except (KeyError, ValueError):
+        return None
 
 
 def _inherited_connections(target: _ApprovalTarget, saved: list[DatasourceKey]) -> frozenset[DatasourceKey]:
@@ -1988,6 +2175,11 @@ class _Connections(NamedTuple):
     pending: list[DatasourceKey]
     # Allowed in this request or inherited, not yet stored: a publish records them.
     unrecorded: frozenset[DatasourceKey]
+
+    def with_pending_approved(self) -> _Connections:
+        """As they are once the person allowed sending the pending ones."""
+        added = frozenset(self.pending)
+        return _Connections(sendable=self.sendable | added, pending=[], unrecorded=self.unrecorded | added)
 
 
 def _pending_connections(
@@ -2024,6 +2216,12 @@ def _datasource_vault(
         raise DatasourceApprovalRequired(
             datasource_labels(source, found.pending), artifact_slug=target.published_dir.name
         )
+    return _allowed_vault(target, found, source=source)
+
+
+def _allowed_vault(target: _ApprovalTarget, found: _Connections, *, source) -> AllowedDataVault:
+    """The vault holding only ``found``'s sendable connections, once the new
+    approvals among them are recorded."""
     if found.unrecorded:
         # Kept when the upload fails: the person approved sending them.
         record_approval(
@@ -2033,6 +2231,40 @@ def _datasource_vault(
             scope=target.scope,
         )
     return AllowedDataVault(source=source, allowed=found.sendable)
+
+
+def _publish_ask(
+    plan: AccessPlan,
+    *,
+    title: str,
+    page: str,
+    publish_target: Path,
+    is_app: bool,
+    files: tuple[str, ...],
+    report_id: str | None,
+    connections: _Connections | None,
+    source,
+    scope: TenantScope | None,
+) -> PublishAsk:
+    """What a publish planned as ``plan`` would do, for a person to allow (cowork.services.publish_approval)."""
+    replaces = _last_publish(publish_target=publish_target, report_id=report_id, scope=scope) if report_id else None
+    sent = sorted(connections.with_pending_approved().sendable) if connections is not None else []
+    return PublishAsk(
+        title=title,
+        page=page,
+        is_app=is_app,
+        files=files,
+        mode=AccessMode(plan.owner_side.get("mode", AccessMode.PUBLIC)),
+        audience=plan.audience,
+        password=plan.effective_access.get("password"),
+        shared_account=uses_shared_publish_token(scope),
+        report_id=report_id,
+        replaces=str(replaces.get("url") or "") or None if replaces is not None else None,
+        connections=tuple(
+            PublishConnection.model_validate(item) for item in (datasource_labels(source, sent) if sent else [])
+        ),
+        new_connections=connections is not None and bool(connections.pending),
+    )
 
 
 def pending_datasources(raw_path: str, *, scope: TenantScope | None) -> list[dict[str, str]]:
@@ -2153,6 +2385,8 @@ def publish_artifact(
     job_budget_s: float | None = None,
     on_job_accepted: Callable[[dict], None] | None = None,
     approved_datasources: frozenset[DatasourceKey] | None = None,
+    approval: PublishApproval | None = None,
+    app_writes_only: bool = False,
 ) -> dict:
     """Zip an artifact and upload it, returning its public URL.
 
@@ -2191,6 +2425,22 @@ def publish_artifact(
     only of connections approved for the artifact's folder, this action's
     included; it raises DatasourceApprovalRequired before uploading while
     metadata.json names any other saved one.
+
+    `approval` is set only by a caller that asks a person before a publish
+    someone else could open (a Factory agent's turn). Once this publish's
+    access and connections are known, and before anything is uploaded or
+    recorded, it raises PublishApprovalRequired unless `approval` covers all
+    of it. That one approval includes the connections, so
+    DatasourceApprovalRequired isn't raised and `approved_datasources` isn't
+    read. None asks nothing more than that.
+
+    `app_writes_only` is set only by the republish that follows a shared
+    doc's edits by itself (cowork.docs.republish). It raises
+    DocChangedOutsideApp before anything is uploaded when the doc, its page,
+    its name, a file its page shows or, without an `approval`, who can open
+    it isn't what the app itself last wrote (cowork.services.app_written).
+    Any other publish of a doc is a person's. Once its upload is out, all of
+    it counts as the app's own. One that fails leaves what waited waiting.
 
     `access` is who the publish opens the artifact for, under MindsHub's
     names (ArtifactAccessRequest): a person's save of the Share dialog as
@@ -2264,10 +2514,15 @@ def publish_artifact(
         raise ValueError(
             "Only web pages, Markdown, PDF, Word, Excel, PowerPoint, CSV and text artifact content can be published"
         )
-    if published_key == DOC_HTML and is_doc_folder(published_dir):
+    is_doc = published_key == DOC_HTML and is_doc_folder(published_dir)
+    # An organization's docs republish through a queue, which keeps no digests.
+    kept_doc = is_doc and (scope is None or not scope.org_mode)
+    # The digest of the doc file the page is rendered from.
+    rendered: str | None = None
+    if is_doc:
         # A doc's page follows its edits a moment later (cowork.docs.writer): send the latest.
         try:
-            refresh_page(published_dir)
+            rendered = refresh_page(published_dir)
         except DocError as exc:
             if exc.code == "busy" and not owner_save:
                 raise DocBeingSaved("This doc is being saved; try again in a moment.") from exc
@@ -2341,6 +2596,8 @@ def publish_artifact(
     with publication_owner(
         publish_target, published_dir=published_dir, publish_url=publish_url, scope=scope,
     ) as ownership:
+        if kept_doc and rendered is not None:
+            rendered = _note_sending(published_dir, rendered)
         published_json = published_dir / ".published.json"
         published_map: dict[str, Any] = {}
         if published_json.is_file():
@@ -2385,7 +2642,7 @@ def publish_artifact(
                 )
                 raise WebsiteRefused(WEBSITE_REQUIRES_OWNER_CODE, remembered=True)
         canonical_artifact_key = _authorization_key(published_dir, published_key, artifacts_base, project_id, scope)
-        from cowork.services.artifact_rename import anton_titles, artifact_name, link_title
+        from cowork.services.artifact_rename import anton_titles, artifact_name, link_shows, link_title
 
         # The artifact's name, sent once and compared after the upload: a
         # rename while a long upload runs is sent right after it.
@@ -2394,20 +2651,25 @@ def publish_artifact(
             titles, publish_target, published_dir, published_key, artifacts_base, publish_url,
         )
         datasource_vault = None
+        datasource_target = datasource_source = connections = None
         if is_fullstack:
             if not canonical_artifact_key:
                 raise ValueError("A full-stack artifact needs its metadata to publish")
-            datasource_vault = _datasource_vault(
-                _ApprovalTarget(
-                    published_dir=published_dir,
-                    publish_target=publish_target,
-                    artifact_key=canonical_artifact_key,
-                    # None when the page isn't this owner's (the claim above).
-                    entry=previous,
-                    scope=scope,
-                ),
-                approved=approved_datasources,
+            datasource_target = _ApprovalTarget(
+                published_dir=published_dir,
+                publish_target=publish_target,
+                artifact_key=canonical_artifact_key,
+                # None when the page isn't this owner's (the claim above).
+                entry=previous,
+                scope=scope,
             )
+            if approval is None:
+                datasource_vault = _datasource_vault(datasource_target, approved=approved_datasources)
+            else:
+                # Read once here. The ask below names them, and only what it
+                # named is recorded and sent.
+                datasource_source = vault_for_scope(scope)
+                connections = _pending_connections(datasource_target, approved=None, vault=datasource_source)
         org_scope = scope if scope is not None and scope.org_mode else None
         restricted = access is not None and access.restricted
         refusal = None
@@ -2443,6 +2705,38 @@ def publish_artifact(
                 _audience_rule_keys(canonical_artifact_key, previous, owner_user_id=org_scope.user_id), org_scope
             )
         plan = _plan_access(password, access, previous, stored=stored)
+        files = (
+            _bundled_files(publish_target, is_fullstack=is_fullstack) if approval is not None or kept_doc else {}
+        )
+        if approval is not None:
+            ask = _publish_ask(
+                plan,
+                title=sent_title or link_title(artifact_name(artifact_dir)) or artifact_dir.name,
+                # An app goes out as a folder, not as one file of it.
+                page=f"{published_dir.name}/{'' if is_fullstack else published_key}",
+                is_app=is_fullstack,
+                files=tuple(files),
+                publish_target=publish_target,
+                report_id=report_id,
+                connections=connections,
+                source=datasource_source,
+                scope=scope,
+            )
+            if not approval.covers(ask=ask):
+                raise PublishApprovalRequired(ask)
+            if connections is not None:
+                datasource_vault = _allowed_vault(
+                    datasource_target, connections.with_pending_approved(), source=datasource_source,
+                )
+        sent_name = _name_part(published_dir) if kept_doc else {}
+        sent_files = _file_parts(published_dir, files) if kept_doc else {}
+        if kept_doc and app_writes_only:
+            # An approval already compares who the page opens for. Without an entry the page would go out as a new one,
+            # which is no digest's.
+            sharing = {} if approval is not None else {
+                app_written.SHARING_PART: shared_with(previous) if isinstance(previous, dict) else "",
+            }
+            _refuse_changed_doc(published_dir, rendered=rendered, parts={**sent_name, **sent_files, **sharing})
         owner_side = plan.owner_side
         # Who the rule shares with: the plan's, then MindsHub's answer
         # to this publish's write, if it makes one.
@@ -2678,6 +2972,19 @@ def publish_artifact(
             published_map[published_key] = entry
             _write_published_map(published_json, published_map)
             if sent_title is not None:
+                link_shows(title_root, sent_title)
+            if kept_doc:
+                app_written.record(published_dir, {**sent_files, app_written.SHARING_PART: shared_with(entry)})
+            if kept_doc and rendered is not None:
+                try:
+                    _count_as_sent(published_dir, sent_name)
+                except (DocError, OSError):
+                    logger.warning("could not remember what a doc's publish sent", exc_info=True,
+                                   extra={"artifact_slug": published_dir.name})
+            # The person allowed the name the ask showed, so a publish that
+            # asked leaves a later rename to the next one, and so does one
+            # that sends only what the app wrote.
+            if sent_title is not None and approval is None and not app_writes_only:
                 # The page is known to be the artifact's own: re-read the name only.
                 current_title = link_title(artifact_name(title_root))
                 if current_title and current_title != sent_title and _send_link_title(
@@ -2686,6 +2993,7 @@ def publish_artifact(
                 ):
                     entry["link_title"] = current_title
                     _write_published_map(published_json, published_map)
+                    link_shows(title_root, current_title)
             if chosen is not None and owner_save:
                 record_owner_choice(
                     key=_rule_key(canonical_artifact_key, entry),
@@ -2805,10 +3113,6 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
         return None
     if not is_fullstack and not is_publishable_static(publish_target, artifacts_base):
         return None
-    try:
-        from anton.publisher import _zip_fullstack, _zip_html
-    except Exception:
-        return None
 
     md_tmp_dir: tempfile.TemporaryDirectory | None = None
     try:
@@ -2818,10 +3122,7 @@ def compute_publish_md5(artifact: Path, *, artifacts_base: Path) -> str | None:
             publish_source = _render_to_page(
                 publish_target, Path(md_tmp_dir.name), background=True
             )
-        if is_fullstack:
-            zipped, _included = _zip_fullstack(publish_source)
-        else:
-            zipped = _zip_html(publish_source, **multi_file_kwargs(_zip_html))
+        zipped = _bundle(publish_source, is_fullstack=is_fullstack)
     except MarkdownRenderBusy:
         raise
     except Exception:
@@ -2969,6 +3270,7 @@ def unpublish_artifact(
             if claim is not PageClaim.OWNED:
                 # Cowork never sends a page id no owner record ties to this
                 # artifact, so the page, if any, stays live; say so.
+                _note_not_shared(published_dir, published_key)
                 published_map.pop(published_key, None)
                 _write_published_map(published_json, published_map)
                 live = isinstance(entry, dict) and entry.get("published", True) is not False and bool(url)
@@ -2980,6 +3282,7 @@ def unpublish_artifact(
             raise FileNotFoundError("No published version on file")
 
         unpublish_identifier(identifier, entry, api_key=api_key, publish_url=publish_url)
+        _note_not_shared(published_dir, published_key)
 
         # Soft-delete: keep report_id (and url) so a later re-publish reuses the
         # same public URL. Only flip `published` off so readers stop showing it as
@@ -3020,7 +3323,12 @@ def published_artifact_access(
 
 
 def update_artifact(
-    raw_path: str, *, scope: TenantScope | None, approved_datasources: frozenset[DatasourceKey] | None = None
+    raw_path: str,
+    *,
+    scope: TenantScope | None,
+    approved_datasources: frozenset[DatasourceKey] | None = None,
+    approval: PublishApproval | None = None,
+    app_writes_only: bool = False,
 ) -> dict:
     """Re-publish an already-published artifact, preserving its URL and access.
 
@@ -3029,6 +3337,7 @@ def update_artifact(
     access object. So reconstruct the prior access from `.published.json` and
     pass it through. The publish also refreshes `published_mtime` under its
     folder lock. Raises FileNotFoundError when there's nothing published to update.
+    `approval` and `app_writes_only` are publish_artifact's.
     """
     # Path first, credential later: an artifact with nothing published must
     # report that, not "configure your API key".
@@ -3043,8 +3352,17 @@ def update_artifact(
     return publish_artifact(
         artifact, artifacts_base=artifacts_base, api_key=api_key,
         publish_url=publish_url, access=access, scope=scope,
-        approved_datasources=approved_datasources,
+        approved_datasources=approved_datasources, approval=approval, app_writes_only=app_writes_only,
     )
+
+
+def update_ask(raw_path: str, *, scope: TenantScope | None) -> PublishAsk:
+    """What `update_artifact` would do now, for a person to allow. Nothing is uploaded or recorded."""
+    try:
+        update_artifact(raw_path, scope=scope, approval=PublishApproval(asks_only=True))
+    except PublishApprovalRequired as required:
+        return required.ask
+    raise AssertionError("an approval that only asks let a publish through")
 
 
 def _resolve_report_id(raw_path: str, *, scope: TenantScope | None) -> ResolvedReport:
@@ -3230,7 +3548,7 @@ def published_state(raw_path: str, *, scope: TenantScope | None) -> dict:
     entry = _load_published_map(published_dir).get(published_key)
     if not isinstance(entry, dict):
         return dict(blank)
-    live = bool(entry.get("published", True)) and bool(entry.get("url"))
+    live = is_live_entry(entry)
     return {
         "report_id": str(entry.get("report_id") or ""),
         "url": str(entry.get("url") or "") if live else "",

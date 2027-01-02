@@ -1804,6 +1804,9 @@ class AntonHarness:
         # go back unless the turn finishes, so the person's next turn tells them.
         built: BuiltChatSession | None = None
         turn_finished = False
+        # The names the project's artifacts had when a Factory agent's turn
+        # started: the turn's end holds the ones that changed since.
+        names_before: dict[str, str | None] | None = None
         # True when the turn's checks refused a folder it would use
         # (PrivateFolderRefused), such as the project's .anton: the turn end
         # then reads nothing in .anton, where the refused entry may be.
@@ -1814,6 +1817,18 @@ class AntonHarness:
 
         async def record_turn_cleanup():
             nonlocal new_slugs, touched_slugs, turn_scope, skill_drafts, turn_revisions
+            if names_before is not None and not folders_refused:
+                # A Factory agent's rename waits for the next publish the person allows, whose card names it.
+                try:
+                    await run_efs(
+                        partial(hold_turn_names, artifacts_base, before=names_before), scope=_units_scope(),
+                        deadline=False,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not hold the names this turn gave its artifacts",
+                        exc_info=True, extra=log_context(conversation_id=conv_id),
+                    )
             if factory_store is not None and (factory_workspace is None or session is None):
                 # Acquisition may have completed on the worker just as this turn was cancelled.
                 await run_on_unit_threads(lease.close)
@@ -1894,6 +1909,9 @@ class AntonHarness:
         from cowork.factory.anton_events import registered_anton_store, turn_observer
         from cowork.factory.anton_launch import anton_turn_workspace
         from cowork.factory.worktree_file_routes import SessionWorkingFolders
+        from cowork.services.artifact_rename import (
+            hold_turn_names, link_titles_below, names_given, sync_turn_link_titles,
+        )
 
         factory_store = registered_anton_store()
         observes_usage = interactive and schedule_id is None
@@ -1907,6 +1925,10 @@ class AntonHarness:
                 workspace = anton_turn_workspace(db_uri=factory_store, conversation_id=str(conv_id),
                                                  project_id=str(conv_project_id))
                 factory_workspace = await run_on_unit_threads(partial(lease.enter_context, workspace))
+            if factory_workspace is not None:
+                names_before = await run_efs(
+                    partial(link_titles_below, artifacts_base), scope=_units_scope(), deadline=False,
+                )
             if factory_workspace is not None and observes_usage and observer is None:
                 # The registry can time out reading the launch. The independent workspace check above
                 # still knows this is a Factory agent. Retry before starting any paid model request.
@@ -2086,14 +2108,15 @@ class AntonHarness:
         if turn_history is not None:
             yield turn_history
         # Last, once everything the person waits for is out: a rename the
-        # agent made shows on the artifact's shared link too.
-        from cowork.services.artifact_rename import sync_turn_link_titles
-
-        await sync_turn_link_titles(
-            artifacts_base, turn_scope or _units_scope(),
-            project_id=str(conv_project_id) if conv_project_id else None,
-            tracked=set(getattr(session, "artifacts_touched", None) or ()),
-        )
+        # agent made shows on the artifact's shared link too. A Factory
+        # agent's doesn't (record_turn_cleanup).
+        if factory_workspace is None:
+            await sync_turn_link_titles(
+                artifacts_base, turn_scope or _units_scope(),
+                project_id=str(conv_project_id) if conv_project_id else None,
+                tracked=set(getattr(session, "artifacts_touched", None) or ()),
+                given=names_given((turn_history.read or turn_history.rows) if turn_history is not None else ()),
+            )
 
     @staticmethod
     def _stamp_message(m) -> dict:
@@ -2400,7 +2423,14 @@ class AntonHarness:
         from .view_tools import build_view_tool
         from .images_tool import AttachedImages, build_images_tool
         CONNECT_DATASOURCE_TOOL = build_cowork_connect_datasource_tool()
-        PUBLISH_TOOL = build_cowork_publish_tool()
+        # A Factory agent asks on a card before a publish, a share or an edit to
+        # a shared doc that someone other than the person could see.
+        ask_first = factory_workspace is not None
+        if ask_first:
+            from cowork.services import app_written
+
+            await run_on_unit_threads(app_written.note_agent_ran)
+        PUBLISH_TOOL = build_cowork_publish_tool(ask_first=ask_first)
         LOOKUP_CONNECTOR_TOOL = build_cowork_lookup_connector_tool()
         REQUEST_CREDENTIALS_TOOL = build_cowork_request_credentials_tool()
         LABEL_CONNECTION_TOOL = build_cowork_label_connection_tool()
@@ -2413,7 +2443,7 @@ class AntonHarness:
             project_name=conversation.project.name,
             project_label=display_label(conversation.project),
         ) if docs else None
-        DOC_TOOLS = build_doc_tools(doc_tool_ctx) if doc_tool_ctx is not None else []
+        DOC_TOOLS = build_doc_tools(doc_tool_ctx, ask_first=ask_first) if doc_tool_ctx is not None else []
 
         try:
             from anton.core.datasources.data_vault import LocalDataVault
@@ -2509,7 +2539,7 @@ class AntonHarness:
         )
         # Sharing an artifact from chat waits on a card the same way (ENG-5386).
         if interactive and elicitor is not None:
-            schedule_tools.append(build_share_tool())
+            schedule_tools.append(build_share_tool(ask_first=ask_first))
         # Looking at an artifact as the preview shows it, and the word that
         # online images are fine in Cowork (ENG-5493): for a turn in the app.
         # The conversation's attached images, filled once they are read below
@@ -2815,8 +2845,9 @@ class AntonHarness:
                     raise
             if factory_workspace is not None:
                 # A work-item chat reaches GitHub and Linear through their hosted
-                # MCP servers, whose writes ask first (confirm_connector_writes
-                # below), never with a token in a cell's environment.
+                # MCP servers, never with a token in a cell's environment. Each
+                # connector tool that isn't a known read asks first, whatever
+                # its service (confirm_connector_writes below).
                 from .factory_tools import FactoryConnectionsVault
 
                 data_vault = FactoryConnectionsVault(source=data_vault)

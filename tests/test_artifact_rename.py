@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import urllib.error
 import pytest
 
 from cowork.db.scoped import LOCAL_SCOPE
+from cowork.services import app_written
 from cowork.services import artifact_rename as rename
 
 pytestmark = pytest.mark.link_title_sync
@@ -747,6 +749,139 @@ async def test_turn_sync_covers_a_metadata_only_rename_with_one_key(tmp_path, mo
 
     assert synced == [folder]
     assert len(credentials) == 1 and key.revoked == 1
+
+
+@pytest.fixture
+def turn_ends(tmp_path, monkeypatch):
+    """Ends an ordinary turn that touched an artifact, and answers the title its link then shows."""
+    monkeypatch.setattr(app_written, "_folder", lambda: tmp_path / "app-written")
+    monkeypatch.setattr(rename, "publish_credential", _returns(_credential()))
+    monkeypatch.setattr(rename, "title_publish_url", _returns(MINDSHUB))
+    _fake_set_title(monkeypatch)
+
+    async def ends(folder, **kwargs):
+        await rename.sync_turn_link_titles(
+            folder.parent, LOCAL_SCOPE, project_id=None, tracked={folder.name}, **kwargs,
+        )
+        return json.loads((folder / ".published.json").read_text())["index.html"]["link_title"]
+
+    return ends
+
+
+async def test_a_name_a_factory_agent_gave_stays_off_the_link_until_it_is_another_one(tmp_path, monkeypatch, turn_ends):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    # A folder whose record can't be read doesn't keep the others from it.
+    broken = base / "a-broken-one"
+    broken.mkdir()
+    (broken / "metadata.json").write_text(json.dumps({"name": "Broken"}))
+    outdated = rename.link_title_outdated
+
+    def reads(live_folder, *args, **kwargs):
+        if live_folder == broken:
+            raise RuntimeError("unreadable")
+        return outdated(live_folder, *args, **kwargs)
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(rename, "link_title_outdated", reads)
+        before = {**rename.link_titles_below(base), broken.name: None}
+        rename.write_artifact_name(_source(base), folder, "The agent's name")
+        # The broken one comes first.
+        unreadable.setattr(rename, "link_titles_below", lambda _base: {
+            broken.name: "Broken", folder.name: "The agent's name",
+        })
+        rename.hold_turn_names(base, before=before)
+    assert await turn_ends(folder) == "Sample slide"
+    rename.write_artifact_name(_source(base), folder, "The person's name")
+    assert await turn_ends(folder) == "The person's name"
+
+
+def test_a_factory_turn_holds_no_name_the_link_already_shows(tmp_path, monkeypatch):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    monkeypatch.setattr(app_written, "_folder", lambda: tmp_path / "app-written")
+    rename.hold_turn_names(base, before={})
+    rename.hold_turn_names(tmp_path / "no-such-project", before={})
+    assert not (tmp_path / "app-written").exists()
+
+
+async def test_a_factory_turn_holds_no_name_that_lagged_before_it_started(tmp_path, turn_ends):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    rename.write_artifact_name(_source(base), folder, "An ordinary chat's name")
+    rename.hold_turn_names(base, before=rename.link_titles_below(base))
+    assert await turn_ends(folder) == "An ordinary chat's name"
+
+
+@pytest.mark.parametrize(("given", "shown"), [
+    ({"slug": "sample-slide-1883d952", "name": "  An ordinary\nchat's name "}, "An ordinary chat's name"),
+    ({"slug": "./sample-slide-1883d952/", "name": "An ordinary chat's name"}, "An ordinary chat's name"),
+    ({"slug": "sample-slide-1883d952", "name": "A name it gave before that"}, "Sample slide"),
+    ({"slug": "another-slide", "name": "An ordinary chat's name"}, "Sample slide"),
+    ({"slug": "sample-slide-1883d952", "primary": "index.html"}, "Sample slide"),
+], ids=["its-own", "its-own-by-path", "another-name", "another-artifact", "no-name"])
+async def test_an_ordinary_turns_own_rename_reaches_the_link_when_a_factory_turn_ends_first(
+    tmp_path, turn_ends, given, shown,
+):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    before = rename.link_titles_below(base)
+    rename.write_artifact_name(_source(base), folder, "An ordinary chat's name")
+    rename.hold_turn_names(base, before=before)
+    rows = [
+        {"role": "assistant", "content": [{"type": "text", "text": "Renaming it."}, {
+            "type": "tool_use", "id": "t1", "name": "update_artifact", "input": given,
+        }]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+        {"role": "assistant", "content": "Done."},
+    ]
+    assert await turn_ends(folder, given=rename.names_given(rows)) == shown
+
+
+@pytest.mark.parametrize("by", ["publish", "rename-while-it-publishes", "rename"])
+async def test_a_held_name_is_held_no_longer_once_the_link_shows_it(tmp_path, monkeypatch, turn_ends, by):
+    from cowork.services import publish
+
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    before = rename.link_titles_below(base)
+    rename.write_artifact_name(_source(base), folder, "The agent's name")
+    rename.hold_turn_names(base, before=before)
+    assert await turn_ends(folder) == "Sample slide"
+    if by != "rename":
+        if by == "rename-while-it-publishes":
+            rename.write_artifact_name(_source(base), folder, "Sample slide")
+
+        def upload(_path, *, title=None, **_kwargs):
+            rename.write_artifact_name(_source(base), folder, "The agent's name")
+            return {"view_url": "https://view.example/r/1", "report_id": "rep1", "md5": "m"}
+
+        monkeypatch.setattr("anton.publisher.publish", upload)
+        publish.publish_artifact(folder, artifacts_base=base, api_key="k", publish_url=MINDSHUB)
+    else:
+        assert await rename.sync_link_title(LOCAL_SCOPE, folder, project_id=None, credential=_credential()) == "updated"
+    # An ordinary chat gives it another name, then the same one again.
+    for name in ("Another name", "The agent's name"):
+        rename.write_artifact_name(_source(base), folder, name)
+        assert await turn_ends(folder) == name
+
+
+async def test_a_held_name_stays_off_the_link_while_the_apps_digests_cant_be_read(tmp_path, monkeypatch, turn_ends):
+    folder, base = _artifact(tmp_path)
+    _publish_entry(folder, link_title="Sample slide")
+    before = rename.link_titles_below(base)
+    rename.write_artifact_name(_source(base), folder, "The agent's name")
+    rename.hold_turn_names(base, before=before)
+
+    def fail(*_args):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(app_written, "recorded", fail)
+        assert await turn_ends(folder) == "Sample slide"
+        # A publish that sent the name goes on. Whether it was the held one can't be told, so it stays held.
+        rename.link_shows(folder, "The agent's name")
+    assert await turn_ends(folder) == "Sample slide"
 
 
 async def test_turn_sync_skips_a_held_publish_lock_at_once(tmp_path, monkeypatch):

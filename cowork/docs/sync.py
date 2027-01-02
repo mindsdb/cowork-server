@@ -13,11 +13,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from cowork.db.scoped import LOCAL_SCOPE, tenant_scope_required
+from cowork.services import app_written
+from cowork.services.projects import projects_root
+from cowork.services.publish import take_doc_as_it_is
 
 from . import republish
 from .model import Doc
 from .service import announce_doc, announce_in_chat
-from .sharing import shared_doc_folders
+from .sharing import doc_folders, is_shared
 
 if TYPE_CHECKING:
     from .store import Wrote
@@ -51,21 +54,35 @@ def after_batch(folder: Path, doc: Doc, batch: list[tuple[Edit, Wrote]]) -> None
             announce_in_chat(edit.conversation_id, wrote.doc, by=edit.by)
     # An org deployment republishes only with a project, which the agent's edits may not name.
     last = next((edit for edit, _wrote in reversed(batch) if edit.project_id), batch[-1][0])
-    republish.schedule(folder, scope=last.scope, project_id=last.project_id, artifact_id=doc["id"])
+    # A person's edit republishes the doc as they shared it. A batch of only a Factory agent's edits is held to what
+    # was allowed for the last of them.
+    approvals = [edit.approval for edit, _wrote in batch]
+    republish.schedule(folder, scope=last.scope, project_id=last.project_id, artifact_id=doc["id"],
+                       approval=approvals[-1] if None not in approvals else None)
 
 
 def catch_up_shared_docs() -> None:
-    """Bring every shared doc's page up to date."""
+    """Bring every shared doc's page up to date, and note which docs the person doesn't share: a sharing record that
+    something else writes for one later isn't the person's."""
     try:
-        folders = shared_doc_folders()
+        folders = list(doc_folders())
     except Exception:  # noqa: BLE001
-        logger.warning("could not list shared docs", exc_info=True)
+        logger.warning("could not list docs", exc_info=True)
         return
+    projects = projects_root(scope=LOCAL_SCOPE)
+    first = app_written.is_first_start(projects)
     for folder in folders:
         try:
+            if not is_shared(folder):
+                app_written.record_missing(folder, {app_written.SHARING_PART: app_written.NOT_SHARED})
+                continue
+            if first:
+                take_doc_as_it_is(folder)
             republish.catch_up(folder, scope=LOCAL_SCOPE)
         except Exception:  # noqa: BLE001 - one doc must not keep the others behind
-            logger.warning("could not bring shared doc %s up to date", folder, exc_info=True)
+            logger.warning("could not bring doc %s up to date", folder, exc_info=True)
+    if first:
+        app_written.first_start_done(projects)
 
 
 def start() -> None:

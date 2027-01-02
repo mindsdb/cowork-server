@@ -12,11 +12,13 @@ import inspect
 import logging
 import os
 import urllib.error
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
+
+from cowork.services import app_written
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +207,65 @@ def link_title_outdated(folder: Path, artifacts_base: Path, *, publish_url: str 
     return title is not None and live[1].get("link_title") != title
 
 
+def link_titles_below(artifacts_base: Path) -> dict[str, str | None]:
+    """The title each artifact of a project gives its link, by slug."""
+    from cowork.services.artifact_identity import artifact_folders_below
+
+    base = Path(artifacts_base)
+    return {slug: link_title(artifact_name(base / slug)) for slug in artifact_folders_below(base=base).found}
+
+
+def hold_turn_names(artifacts_base: Path, *, before: Mapping[str, str | None]) -> None:
+    """At the end of a Factory agent's turn: a name it gave an artifact stays off the artifact's shared link. The next
+    publish the person allows sends it, and so does a person's own rename. A later turn that touches the artifact
+    doesn't. ``before`` is link_titles_below at the turn's start. Looks at every artifact of the project, since the
+    agent's own list lacks one whose name a cell wrote."""
+    base = Path(artifacts_base)
+    for slug, title in link_titles_below(base).items():
+        try:
+            if title is not None and title != before.get(slug) and link_title_outdated(base / slug, base):
+                app_written.record(base / slug, {app_written.HELD_NAME_PART: app_written.digest(title.encode())})
+        except Exception:  # noqa: BLE001 - the turn is done, and one artifact must not keep the others from it
+            logger.warning("Could not hold the name of %s", base / slug, exc_info=True)
+
+
+def _is_held(folder: Path, title: str) -> bool:
+    """Raises OSError when that can't be told, and the turn's end then sends no name."""
+    return app_written.recorded(folder, app_written.HELD_NAME_PART) == app_written.digest(title.encode())
+
+
+def link_shows(folder: Path, title: str) -> None:
+    """The link of the artifact *folder* got *title*, so a name held off it that reads the same is held no longer. One
+    that can't be read stays held."""
+    if app_written.state(folder, app_written.HELD_NAME_PART, app_written.digest(title.encode())) == "ours":
+        app_written.drop(folder, app_written.HELD_NAME_PART)
+
+
+def names_given(rows: Iterable[object]) -> dict[str, str | None]:
+    """The link title of each artifact that a turn's own ``update_artifact`` calls named, by slug, from the turn's
+    tool rows."""
+    named: dict[str, str | None] = {}
+    for row in rows:
+        content = row.get("content") if isinstance(row, dict) else None
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict) or (block.get("type"), block.get("name")) != ("tool_use", "update_artifact"):
+                continue
+            asked = block.get("input")
+            if isinstance(asked, dict) and asked.get("name") is not None:
+                named[Path(str(asked.get("slug") or "")).name] = link_title(asked["name"])
+    return named
+
+
+def _turn_may_send_title(folder: Path, artifacts_base: Path, *, publish_url: str, given: str | None) -> bool:
+    """Whether a turn's end gives *folder*'s link the artifact's name: it lags, and it isn't one a Factory agent chose.
+    ``given`` is the name this turn's own agent gave the artifact, which counts even when a Factory agent's turn that
+    ended meanwhile held it."""
+    if not link_title_outdated(folder, artifacts_base, publish_url=publish_url):
+        return False
+    title = link_title(artifact_name(folder))
+    return title is not None and (title == given or not _is_held(folder, title))
+
+
 def _record_link_title(published_dir: Path, published_key: str, report_id: str, title: str) -> None:
     """Note in the entry the title the link was just given. Runs holding the
     artifact lock and publication_owner, as every publish writes the entry."""
@@ -270,6 +331,7 @@ def sync_published_title(
                 report_id, title, timeout=max(1, int(timeout_s)), artifact_key=artifact_key,
                 api_key=api_key, publish_url=publish_url, ssl_verify=publisher_request_ssl_verify(),
             )
+            link_shows(folder, title)
             try:
                 _record_link_title(published_dir, published_key, report_id, title)
             except Exception:
@@ -468,6 +530,7 @@ async def sync_turn_link_titles(
     *,
     project_id: str | None,
     tracked: set[str] | None,
+    given: Mapping[str, str | None] | None = None,
     budget_s: float = TURN_LINK_TITLE_BUDGET_S,
 ) -> None:
     """After a turn's cards are out: the links of the artifacts the agent's
@@ -478,6 +541,9 @@ async def sync_turn_link_titles(
     pass; a held publish lock is skipped at once (that publish sends the name
     itself), and what the budget leaves out the next rename, turn end or
     publish catches up.
+
+    A name a Factory agent gave stays off the link (hold_turn_names), unless
+    this turn gave it too: *given* is names_given of its tool rows.
 
     A turn whose scope names no person owns nothing, so nothing
     syncs; its next owner's turn or publish catches up."""
@@ -490,7 +556,7 @@ async def sync_turn_link_titles(
         # One deadline for preparation and the loop: this runs before the
         # reply's last frame.
         async with asyncio.timeout(budget_s):
-            await _sync_turn(artifacts_base, scope, project_id, tracked, held, abandoned, deadline)
+            await _sync_turn(artifacts_base, scope, project_id, tracked, given or {}, held, abandoned, deadline)
     except TimeoutError:
         logger.warning("The turn's link titles did not finish within %.1f s", budget_s)
     except Exception:
@@ -513,7 +579,7 @@ async def _revoke_held(held: list[PublishCredential]) -> None:
 
 
 async def _sync_turn(
-    artifacts_base: Path, scope, project_id: str | None, tracked: set[str],
+    artifacts_base: Path, scope, project_id: str | None, tracked: set[str], given: Mapping[str, str | None],
     held: list[PublishCredential], abandoned: list[asyncio.Future], deadline: float,
 ) -> None:
     from cowork.db.units import run_efs
@@ -542,7 +608,10 @@ async def _sync_turn(
     # Only a published link whose title lags the name needs a credential.
     slugs = [
         slug for slug in slugs
-        if await run_efs(partial(link_title_outdated, base / slug, base, publish_url=publish_url), scope=scope)
+        if await run_efs(
+            partial(_turn_may_send_title, base / slug, base, publish_url=publish_url, given=given.get(slug)),
+            scope=scope,
+        )
     ]
     if not slugs:
         return
