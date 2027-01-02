@@ -97,6 +97,7 @@ from cowork.factory.relaunch import RelaunchRefused, StaleRelaunch, relaunch, re
 from cowork.factory.tray_contracts import TrayReopenAnswer, TrayReopenRequest
 from cowork.factory.session_end import CloseCheckChanged, CloseEndNotDue, SessionNotFound, end_session
 from cowork.factory.session_launches import LaunchSequenceError
+from cowork.factory.sub_sessions import withdraw_refused_start
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore, require_registration_store
 from cowork.factory.work_items import WorkItemNotFound
 from cowork.schemas.responses import ResponsesRequest
@@ -248,10 +249,16 @@ def check_go(body: GoCheckRequest, db_uri: RegistrationStore, request: Request,
     except GoRefused as refusal:
         if refusal.detail == "anton_git_source_unwritable":
             _reopen_refused_anton_go(body=body, db_uri=db_uri, reason="anton_git_source_unwritable")
+        elif refusal.status_code == 409 and refusal.detail != "skill_warnings_changed":
+            # The window keeps the go of a start whose warnings changed, and starts any other refused one afresh.
+            withdraw_refused_start(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
+                                   opened_seq=body.expected_opened_seq)
         raise HTTPException(status_code=refusal.status_code, detail=refusal.detail, headers=refusal.headers) from None
     except ExtraFolderUnavailable as unavailable:
         reopen_refused_send_back_go(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
                                     opened_seq=body.expected_opened_seq, folder=unavailable.folder)
+        withdraw_refused_start(db_uri=db_uri, owner=factory_owner_user_id(), ask_id=body.ask_id,
+                               opened_seq=body.expected_opened_seq)
         raise _extra_folder_unavailable(unavailable) from None
 
 

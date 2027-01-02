@@ -236,7 +236,7 @@ def recover_unprepared_engine_launch(*, db_uri: str, session_id: str, pending: b
         return False
     except SessionNotFound:
         pass
-    except (OSError, WorkspaceError):
+    except (OSError, WorkspaceError, WorktreeRefused):
         # The ask is already reopened. Keep its unstarted Code claim so the
         # next startup retries cleanup even for an already cancelled launch.
         logger.warning("Deferred Factory workspace cleanup for session %s", session_id, exc_info=True)

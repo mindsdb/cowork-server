@@ -10,6 +10,7 @@ from cowork.factory import engine_plan_go, engine_wrap_up, lineage
 from cowork.factory.connection_rules import migration_engine
 
 from cowork.factory.contract import (
+    FACTORY_LIBRARY_PASSAGE_WRITER_PATH,
     ERROR_CODE_HEADER,
     FACTORY_LIBRARY_PAGES_PATH,
     FACTORY_LIBRARY_THREAD_PATH,
@@ -25,7 +26,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.library_threads import link_reply, list_threads, prepare_reply
 from cowork.factory.lineage import run_factory_migrations
-from cowork.factory.models import AskRow, LibraryTraySendRow
+from cowork.factory.models import AskRow, LibraryPageRow, LibraryTraySendRow
 from cowork.factory.records_delete import delete_all_records
 from cowork.factory.schemas import factory_api_markers
 from cowork.factory.tray import TrayError
@@ -76,6 +77,20 @@ def _comment(*, page: str) -> dict:
         "text": "Check the second step.", "request_id": str(uuid4()),
         "anchor": note_body(page_id=page)["anchor"],
     }
+
+
+def test_the_window_reads_which_agent_wrote_a_passage_and_writes_nothing(*, page, library_api, factory_home):
+    path = FACTORY_LIBRARY_PASSAGE_WRITER_PATH.format(page_id=page)
+    anchor = note_body(page_id=page)["anchor"]
+    with read_transaction(db_uri=factory_home.db_uri) as db:
+        writer = db.get(LibraryPageRow, page).writer_session_id
+    answer = library_api.post(path, headers=WINDOW, json=anchor)
+    assert (answer.status_code, answer.json()) == (200, {"session_id": writer}) and writer is not None
+    assert library_api.post(path, json=anchor).status_code == 403
+    assert library_api.post(path, headers=WINDOW, json={}).status_code == 422
+    unknown = FACTORY_LIBRARY_PASSAGE_WRITER_PATH.format(page_id=str(uuid4()))
+    assert library_api.post(unknown, headers=WINDOW, json=anchor).status_code == 404
+    assert _list(client=library_api, page=page) == []
 
 
 def _create(*, client, page: str, body: dict | None = None) -> dict:

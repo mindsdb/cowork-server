@@ -1131,6 +1131,8 @@ class SubSessionReportAskedData(EventData):
     #: Where the report goes: the parent's Messages, or the sub-session's own section of the findings page once the
     #: parent no longer takes mail.
     to: Literal["parent", "findings"]
+    #: The line that asks for the report, by which a hosted agent's turn that opens with it is known.
+    line: str
 
 
 class SubSessionReportAsked(_Envelope):
@@ -1139,6 +1141,19 @@ class SubSessionReportAsked(_Envelope):
     kind: Literal["sub_session.report_asked"] = "sub_session.report_asked"
     source: Literal["window"] = "window"
     data: SubSessionReportAskedData
+
+
+class SubSessionReportLineData(EventData):
+    #: ``given`` once the line went to the agent, and ``dropped`` when it never will.
+    state: Literal["given", "dropped"]
+
+
+class SubSessionReportLine(_Envelope):
+    """What became of the line a press of "Report to {agent}" sends (``cowork.factory.sub_session_reports``)."""
+
+    kind: Literal["sub_session.report_line"] = "sub_session.report_line"
+    source: Literal["sidecar"] = "sidecar"
+    data: SubSessionReportLineData
 
 
 class MailWakeBlocked(_Envelope):
@@ -1302,6 +1317,7 @@ FactoryEvent = Annotated[
     | MailRead
     | MailWakeBlocked
     | SubSessionReportAsked
+    | SubSessionReportLine
     | MailWakeObserved
     | MemoryProposed
     | MemoryDecision

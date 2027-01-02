@@ -28,7 +28,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.ask_records import (
     NONBLOCKING_ASK_KINDS, Ask, AskOpenedData, Harness, HookMatch, OpenAsk, Proposal, ask_from_row, ask_row,
-    opened_ahead,
+    opened_ahead, proposal_of,
 )
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.events import (
@@ -706,7 +706,15 @@ def reopen_launch_ask(
     the page to publish at its next read.
 
     ``folder`` is the Project's extra folder that stopped the go, with ``reason`` ``extra_folder_unavailable``
-    (``Ask.launch_failure_folder``). Every other reopen clears it with the reason it replaces."""
+    (``Ask.launch_failure_folder``). Every other reopen clears it with the reason it replaces.
+
+    A sub-session's go had no card, since its box opens a fresh ask at each Start. So its ask is withdrawn, which also
+    gives its number to the next one. One that continues from a note has its card and reopens like any other."""
+    started = proposal_of(row=row)
+    if started is not None and started.flow_agent == "sub_session" and row.note_continuation is None:
+        if row.state != "withdrawn":
+            withdraw_in_transaction(session=session, row=row, reason=reason or "")
+        return None
     auto_log_page_id = None
     if row.go_by == "auto":
         from cowork.factory.auto_mode import log_auto_not_started_in_transaction

@@ -37,6 +37,8 @@ from cowork.factory.deleted_projects import stored_projects
 from cowork.factory.git_worktree_list import checked_out_branches, worktree_folders
 from cowork.factory.lifecycle_contracts import CompareError
 from cowork.factory.models import FactoryBranchLease, FactoryBranchWorktree, FactoryHostedTab, FactoryWorkItemRepositoryRow, FactoryWorktree
+from cowork.factory.session_launches import stored_projection
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_branch import FETCH_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS, REPOSITORY_VARIABLES, checkout_identity
 from cowork.factory.work_item_contracts import WorkItemRepository
 from cowork.factory.work_items import WorkItemNotFound, get_work_item_in_transaction
@@ -131,6 +133,43 @@ class _Location:
     @property
     def key(self) -> tuple[str, str]:
         return self.repository.resource_id, self.branch
+
+
+@dataclass(frozen=True)
+class SessionFolders:
+    """A sub-session of the work item whose folders are still there, and what no commit of them holds."""
+
+    session_id: str
+    number: int
+    held: worktrees.UncommittedFiles
+
+
+def inspect_session_folders(*, db_uri: str, owner: str, work_item_ids: Sequence[str]) -> dict[str, list[SessionFolders]]:
+    """Each work item's sub-sessions that hold files no commit has, or a folder that can't be read, in their order. The
+    close ends them, and their folders go with them. Runs Git, so call it outside a transaction."""
+    folders: list[tuple[str, SessionProjection, list[FactoryWorktree], dict[str, str]]] = []
+    with read_transaction(db_uri=db_uri) as session:
+        for item_id in work_item_ids:
+            by_session: dict[str, list[FactoryWorktree]] = {}
+            for row in session.exec(select(FactoryWorktree).where(
+                FactoryWorktree.work_item_id == item_id, FactoryWorktree.owner_user_id == owner,
+                col(FactoryWorktree.removed_at).is_(None),
+            ).order_by(col(FactoryWorktree.id))):
+                by_session.setdefault(row.session_id, []).append(row)
+            for session_id, rows in by_session.items():
+                agent = stored_projection(session=session, session_id=session_id)
+                if agent is not None and agent.sub_session is not None:
+                    folders.append((item_id, agent, rows,
+                                    worktrees.folder_names(session=session, project_id=agent.project_id)))
+        session.expunge_all()
+    found: dict[str, list[SessionFolders]] = {}
+    for item_id, agent, rows, names in folders:
+        held = worktrees.uncommitted_files(rows=rows, names=names)
+        if held.files or held.unread:
+            assert agent.sub_session is not None
+            found.setdefault(item_id, []).append(
+                SessionFolders(session_id=agent.session_id, number=agent.sub_session.numbers[-1], held=held))
+    return {item_id: sorted(sessions, key=lambda entry: entry.number) for item_id, sessions in found.items()}
 
 
 def _locations(*, db_uri: str, owner: str, work_item_id: str) -> list[_Location]:
