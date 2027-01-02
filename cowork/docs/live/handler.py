@@ -109,7 +109,9 @@ class _Session:
         elif kind == "doc.open":
             self._start(self._open(connection, doc, message), opens=doc)
         elif kind == "doc.ops":
-            self._start(self._ops(connection, self._docs.get(doc), doc, message))
+            # Whether it is taken is settled here: leaving may end the subscription before the task starts.
+            sub = self._docs.get(doc)
+            self._start(self._ops(connection, sub if sub is not None and sub.live else None, doc, message))
 
     def over(self) -> None:
         for doc in {*self._docs, *filter(None, self._tasks.values())}:
@@ -192,7 +194,7 @@ class _Session:
             return
         if _too_fast(self._recent):
             refused: DocError | None = DocError("rate_limited", "too many edits at once; try again in a moment.")
-        elif sub is None or not sub.live:
+        elif sub is None:
             await connection.send_json({"type": "doc.closed", "doc": doc, "reason": "expired"})
             return
         else:
