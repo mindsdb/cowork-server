@@ -3,8 +3,10 @@
 The press gives the sub-session one line that asks for the report. A hosted agent's line goes through desktop main's
 queue as a send record (``send_records.write_send_record``), a Codex · MindsHub agent's through Code, and an Anton
 agent's as a turn of its chat. Each press is a ``sub_session.report_asked`` event, so the session's row says when the
-report was asked for and when it arrived (``session_state.SubSessionReport``), and the one report it asked for may wake
-a parent that runs in Bypass permissions (``mail_wake._asked_report``).
+report was asked for and when it arrived (``session_state.SubSessionReport``). The one report it asked for may wake a
+parent that runs in Bypass permissions (``mail_wake._asked_report``): the first message of the turn the line opens. A
+``sub_session.report_line`` event says when the line went to the agent, or that it never will, which takes the press
+back.
 
 The report goes to the parent's Messages. Once the parent's run is closed it goes to the sub-session's own section of
 the findings page, and never to the stage's next agent.
@@ -14,8 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from sqlmodel import Session
 
@@ -25,7 +26,9 @@ from cowork.factory.engine_kept_line import desktop_engine, give_line, refuse_bl
 from cowork.factory.engine_plan_go import sender_lock
 from cowork.factory.event_stream import append_in_transaction
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_launches import active_launch_in_transaction, agent_names, stored_projection
+from cowork.factory.session_launches import (
+    active_launch_in_transaction, agent_names, last_launch_state_in_transaction, stored_projection,
+)
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -60,12 +63,32 @@ def ask_for_report_in_transaction(*, session: Session, owner: str, session_id: s
         name = agent_names(
             session=session, user_id=owner, project_id=launch.project_id, session_ids=[parent_id],
         ).get(parent_id)
+    line = _line(row=row, parent_name=name)
     append_in_transaction(session=session, event=events.SubSessionReportAsked(
         user_id=owner, project_id=launch.project_id, session_id=session_id, harness=row.harness,
         work_item_id=row.work_item_id,
-        data=events.SubSessionReportAskedData(to="parent" if name is not None else "findings"),
+        data=events.SubSessionReportAskedData(to="parent" if name is not None else "findings", line=line),
     ))
-    return _line(row=row, parent_name=name)
+    return line
+
+
+def report_line_moved_in_transaction(*, session: Session, session_id: str, state: Literal["given", "dropped"]) -> None:
+    """Record that the line of the latest press went to the sub-session, or that it never will, so the exception its
+    report gets starts with the line's turn or ends with the line (``session_state.ReportAsk``)."""
+    row = stored_projection(session=session, session_id=session_id)
+    launch = last_launch_state_in_transaction(session=session, session_id=session_id)
+    if row is None or row.report_ask is None or launch is None:
+        return
+    append_in_transaction(session=session, event=events.SubSessionReportLine(
+        user_id=launch[0].user_id, project_id=launch[0].project_id, session_id=session_id, harness=row.harness,
+        work_item_id=row.work_item_id, data=events.SubSessionReportLineData(state=state),
+    ))
+
+
+def _line_moved(*, db_uri: str, session_id: str, state: Literal["given", "dropped"]) -> None:
+    with write_transaction(db_uri=db_uri) as session:
+        report_line_moved_in_transaction(session=session, session_id=session_id, state=state)
+    notifier_for(db_uri=db_uri).publish()
 
 
 def _refused(reason: str) -> AskError:
@@ -107,17 +130,28 @@ async def _send_to_chat(*, db_uri: str, session_id: str, line: str, launch_seq: 
     # Every agent's send records load this module, so only an Anton report loads the chat's code.
     from cowork.factory.anton_ticket_line import send_when_free
 
+    given = False
+
+    def read() -> Delivery | None:
+        # Read again before each try, so a try that failed gave the chat nothing.
+        nonlocal given
+        given = False
+        return _anton_delivery(db_uri=db_uri, session_id=session_id, line=line, launch_seq=launch_seq)
+
+    def starting() -> None:
+        nonlocal given
+        _line_moved(db_uri=db_uri, session_id=session_id, state="given")
+        given = True
+
     try:
-        sent = await send_when_free(
-            read=partial(_anton_delivery, db_uri=db_uri, session_id=session_id, line=line, launch_seq=launch_seq),
-            settle=lambda _: False, agent_warmup=agent_warmup,
-        )
+        if not await send_when_free(read=read, settle=lambda _: False, agent_warmup=agent_warmup, starting=starting):
+            given = False
     except Exception:
         logger.exception("Could not ask an Anton sub-session for its report", extra={"session_id": session_id})
-        return
-    if not sent:
-        logger.warning("An Anton sub-session's chat stayed busy, so it wasn't asked for its report",
-                       extra={"session_id": session_id})
+        given = False
+    if not given:
+        logger.warning("An Anton sub-session wasn't asked for its report", extra={"session_id": session_id})
+        await asyncio.to_thread(_line_moved, db_uri=db_uri, session_id=session_id, state="dropped")
 
 
 #: The sends that wait for their chat. The event loop keeps only a weak reference to a task.
@@ -144,6 +178,15 @@ def _give_engine(*, db_uri: str, session_id: str, line: str) -> None:
             refuse_blocked(db=session, session_id=session_id)
         return True
 
+    taken = False
     with sender_lock(session_id):
-        service, credentials = desktop_engine(db_uri=db_uri)
-        give_line(service=service, session_id=session_id, text=line, credentials=credentials, still_waits=still_waits)
+        # Before the send, since the line's turn can start before Code answers.
+        _line_moved(db_uri=db_uri, session_id=session_id, state="given")
+        try:
+            service, credentials = desktop_engine(db_uri=db_uri)
+            taken = give_line(
+                service=service, session_id=session_id, text=line, credentials=credentials, still_waits=still_waits,
+            )
+        finally:
+            if not taken:
+                _line_moved(db_uri=db_uri, session_id=session_id, state="dropped")

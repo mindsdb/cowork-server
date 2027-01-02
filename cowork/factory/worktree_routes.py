@@ -32,6 +32,7 @@ from cowork.api.v1.permissions import WindowProof, require
 from cowork.factory.environment import factory_owner_user_id
 from cowork.factory.session_launches import LaunchSequenceError
 from cowork.factory.setup_threads import off_the_shared_threads
+from cowork.factory.sub_sessions import withdraw_refused_start
 from cowork.factory.token_routes import LaunchSequence, RegistrationStore
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.work_items import WorkItemNotFound
@@ -281,11 +282,22 @@ async def prepare(body: PrepareRequest, db_uri: RegistrationStore) -> PreparedFo
     except WorktreeRefused as error:
         if error.code == "anton_git_source_unwritable" or error.code == "anton_port_name_not_supported":
             await _reopen_refused_anton_go(body=body, owner=owner, db_uri=db_uri, reason=error.code)
+        else:
+            await _withdraw_refused_start(body=body, owner=owner, db_uri=db_uri)
         return _refusal(error)
     except (WorkspaceError, OSError) as error:
+        await _withdraw_refused_start(body=body, owner=owner, db_uri=db_uri)
         return _refusal(WorktreeRefused("checkout_failed", str(error)))
     except branch_worktrees.WorktreeHeld as error:
         return _held(error)
+
+
+async def _withdraw_refused_start(*, body: PrepareRequest, owner: str, db_uri: str) -> None:
+    """Withdraw the ask of a sub-session whose folders could not be made (``sub_sessions.withdraw_refused_start``)."""
+    if body.ask_id is not None:
+        await off_the_shared_threads(partial(
+            withdraw_refused_start, db_uri=db_uri, owner=owner, ask_id=body.ask_id, opened_seq=body.opened_seq,
+        ))
 
 
 async def _reopen_refused_anton_go(*, body: PrepareRequest, owner: str, db_uri: str, reason: AntonReopenReason) -> None:

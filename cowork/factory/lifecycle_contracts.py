@@ -92,6 +92,21 @@ class LocalFile(BaseModel):
     path: str
 
 
+class SessionFiles(BaseModel):
+    """What the end of one of the work item's sub-sessions loses with its folders: the files no commit holds. Its commits
+    are kept. Mirrored by ``SessionFiles`` in cowork's src/renderer/cowork/factory/inbox/workItemLifecycle.ts."""
+
+    work_item_id: str
+    session_id: str
+    #: The number in its name: 2 for Session 2.
+    number: int
+    #: At most ``worktrees.UNCOMMITTED_FILES_MAX`` paths. With several folders each starts with its repository's name.
+    files: list[str]
+    count: int
+    #: The folders Cowork could not read, by name, so what their end loses is unknown.
+    unread_folders: list[str]
+
+
 class LocalBranch(BaseModel):
     work_item_id: str
     repo: str
@@ -137,6 +152,7 @@ class LifecycleResult(BaseModel):
     open_asks: list[OpenAsk] = Field(default_factory=list)
     running_agents: list[RunningAgent] = Field(default_factory=list)
     uncommitted_files: list[LocalFile] = Field(default_factory=list)
+    session_files: list[SessionFiles] = Field(default_factory=list)
     unpushed_branches: list[LocalBranch] = Field(default_factory=list)
     missing_checkouts: list[MissingCheckout] = Field(default_factory=list)
     unavailable: list[Unavailable] = Field(default_factory=list)

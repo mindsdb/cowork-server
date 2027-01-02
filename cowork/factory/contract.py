@@ -580,6 +580,9 @@ FACTORY_LIBRARY_PAGES_PATH = "/api/v1/factory/library/pages"
 #: The Library reader's margin conversations. Mirrored by cowork's src/shared/library-threads.ts.
 FACTORY_LIBRARY_THREADS_PATH = FACTORY_LIBRARY_PAGES_PATH + "/{page_id}/threads"
 FACTORY_LIBRARY_THREAD_PATH = FACTORY_LIBRARY_THREADS_PATH + "/{thread_id}"
+#: The agent that wrote a selected passage, which a sub-session started from it goes under. A read that takes the
+#: passage's anchor as its body. Mirrored in cowork's src/shared/factory-contract.ts.
+FACTORY_LIBRARY_PASSAGE_WRITER_PATH = FACTORY_LIBRARY_PAGES_PATH + "/{page_id}/passage-writer"
 FACTORY_LIBRARY_ATTACHMENT_PATH = FACTORY_LIBRARY_PAGES_PATH + "/attachment"
 FACTORY_LIBRARY_ATTACHMENT_AVAILABILITY_PATH = FACTORY_LIBRARY_ATTACHMENT_PATH + "/availability"
 #: One level of a project's own Library folder, which the Library list's folder group reads as each folder opens

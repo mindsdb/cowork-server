@@ -83,6 +83,8 @@ class EngineSessionConfig:
     factory_ports: tuple[tuple[str, int], ...] = ()
     # Factory validates the writer's hold or the reader's detached folders before granting these paths.
     factory_workspaces: tuple[str, ...] = ()
+    # The task is a sub-session that may write, so its detached folders in factory_workspaces are its to change.
+    factory_writes_own_folders: bool = False
     # The connected worker keeps its identity and run credentials beside its coding tree.
     worker_storage_root: str | None = None
     # Fork this source thread in the new runtime, which owns the resulting child.
