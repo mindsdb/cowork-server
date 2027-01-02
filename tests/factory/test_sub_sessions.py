@@ -25,7 +25,7 @@ from cowork.factory.contract import (
 from cowork.factory import events
 from cowork.factory.event_stream import append_event
 from cowork.factory.handoffs import current_flow_session, starts_on_their_way
-from cowork.factory.inbox_new import _waits_for_nothing
+from cowork.factory.inbox_new import waits_for_nothing
 from cowork.factory.launches import GoRefused
 from cowork.factory.library import _agent_findings_markdown, _findings_place
 from cowork.factory.measurement_rollups import Estimate, _ratio, sub_session_hours
@@ -710,7 +710,7 @@ def _event(world, session_id: str, kind, data, *, source: str):
 
 def _idle_waits_for_nothing(world, session_id: str) -> bool:
     with read_transaction(db_uri=world.db_uri) as db:
-        return _waits_for_nothing(session=db, session_id=session_id, work_item_id=world.item_id)
+        return waits_for_nothing(session=db, session_id=session_id, work_item_id=world.item_id)
 
 
 async def _press(world, session_id: str, *, record_id: str | None = None, **fields):
