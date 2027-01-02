@@ -19,7 +19,7 @@ from tests.factory.test_inbox_new import OWNER
 
 store = inbox.store
 AGENT = "s-asks"
-#: ENG-6097's Build, which ended its turn on this and opened no ask.
+#: A Build agent's last words, as its turn ended with no ask open.
 QUESTION = "Do you approve both boards, with the writing row moved under In progress? If not, tell me what to change."
 REPLY = f"The boards are drawn, and both checks pass.\n\n{QUESTION}"
 
