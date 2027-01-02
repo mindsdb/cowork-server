@@ -1465,6 +1465,22 @@ def test_force_stop_must_be_offered_by_a_dispatched_claude_stop():
             assert agent.apply("stop.updated", "window", attempt_id="one", outcome="forced").stop_attempt.phase == "forced"
 
 
+@pytest.mark.parametrize(("next_turn", "cut"), [
+    ({"next_prompt": True, "next_task_notification": True}, True),
+    ({"next_prompt": True, "next_peer_message": True}, True),
+    ({"next_prompt": True}, False),
+])
+def test_a_stop_confirmed_by_the_next_turn_counts_as_a_cut_unless_the_user_opened_it(next_turn, cut):
+    """The next turn is on record before the stop it confirms, so the row never reads Stopped."""
+    agent = Agent()
+    agent.working()
+    agent.apply("stop.requested", "window", attempt_id="one", how="now")
+    for outcome in ("claimed", "authorized", "dispatched"):
+        agent.apply("stop.updated", "window", attempt_id="one", outcome=outcome)
+    row = agent.apply("stopped", "window", attempt_id="one", how="now", **next_turn)
+    assert (row.state, row.cut_at is not None) == ("working", cut)
+
+
 def test_stopped_survives_a_restore_and_accepts_the_users_own_prompt():
     agent = Agent()
     agent.working()

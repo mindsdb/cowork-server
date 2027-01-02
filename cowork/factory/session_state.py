@@ -397,6 +397,12 @@ class SessionProjection(SessionRow):
     #: reads says that the agent is still ending (``session_rows._public_row``). Any other state clears it.
     ending_process: EndingProcess | None = None
     conversation_had_turn: bool = False
+    #: When a turn of the agent was last cut: interrupted, stopped or failed. A turn that the user opens clears it, and
+    #: one that Claude Code or another agent opens doesn't, so a Start queued before the cut still waits for the user
+    #: (``queued_starts``).
+    cut_at: AwareDatetime | None = None
+    #: What the latest Claude Stop hook's first background task runs (``events.BackgroundTasks.name``).
+    background_task: str | None = None
     #: No turn runs while an ask holds the row in Needs you: the turn ended under the ask, as a sign-off's does,
     #: or the ask opened between turns. The ask's answer then leaves the row idle, not working.
     idle_under_ask: bool = False
@@ -1018,6 +1024,7 @@ def _turn(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
         )
         row = row.model_copy(update={
             "background_tasks": background.background_tasks, "recurring_crons": background.recurring_crons,
+            "background_task": name if isinstance(tasks, dict) and isinstance(name := tasks.get("name"), str) else None,
             "pending_wakeups": wakeups if type(wakeups) is int and wakeups > 0 else 0,
         })
     if row.state == "needs_you":
@@ -1171,8 +1178,30 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):
         reduced = reduced.model_copy(update={"released_asks": {}})
-    reduced = _reported(reduced, event)
+    reduced = _cut(current=row, reduced=_reported(reduced, event), event=event)
     return _ending_process(current=row, reduced=_past_the_deleted_turn(current=row, reduced=reduced), event=event)
+
+
+#: A session in one of these had its last turn cut.
+CUT_STATES: frozenset[SessionState] = frozenset({"stopped", "interrupted", "failed"})
+#: The openers of a turn that the user asked for.
+_USERS_OPENERS = frozenset({"user", "resume", "start_line"})
+
+
+def _cut(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """Keep when the agent's turn was cut (``SessionProjection.cut_at``)."""
+    data = event.data
+    if event.kind == "turn.started":
+        opened = reduced.turn_index != current.turn_index and data.get("opened_by") in _USERS_OPENERS
+        return reduced.model_copy(update={"cut_at": None}) if opened and reduced.cut_at is not None else reduced
+    interrupted = (event.kind == "turn.ended" and data.get("reason") == "interrupt"
+                   and data.get("turn_index") == reduced.turn_index)
+    # The confirmation of a stop can come after the turn that followed it, which the user's own prompt opened or not.
+    stopped_before_next = (event.kind == "stopped" and data.get("next_prompt") is True
+                           and (data.get("next_peer_message") is True or data.get("next_task_notification") is True))
+    if interrupted or stopped_before_next or (reduced.state in CUT_STATES and current.state not in CUT_STATES):
+        return reduced.model_copy(update={"cut_at": event.at})
+    return reduced
 
 
 def _ending_process(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:

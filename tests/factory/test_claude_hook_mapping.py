@@ -40,16 +40,17 @@ def test_prompt_is_scoped_to_the_launch_and_keeps_no_claim_about_which_character
 
 
 def test_stop_carries_the_reply_and_only_the_documented_background_and_cron_summaries():
+    """The one command it keeps names the task that still runs, for the row of a Start that waits behind it."""
     hook = observation(
         "Stop", last_assistant_message="Reading finished.",
-        background_tasks=[{"type": "shell", "command": "a private command"}, {"type": "subagent"}],
+        background_tasks=[{"type": "shell", "command": "pnpm dev", "cwd": "/private"}, {"type": "subagent", "description": "private"}],
         session_crons=[{"recurring": False, "prompt": "a private prompt"}, {"recurring": True}],
     )
     event = map_observation(hook, turn_index=7).event
     assert event.kind == "turn.ended"
     assert event.data.model_dump() == {
         "turn_index": 7, "reason": "stop", "reply": "Reading finished.",
-        "background_tasks": {"count": 2, "types": ["shell", "subagent"]},
+        "background_tasks": {"count": 2, "types": ["shell", "subagent"], "name": "pnpm dev"},
         "session_crons": {"count": 2, "recurring": True},
     }
 

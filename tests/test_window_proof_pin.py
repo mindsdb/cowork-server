@@ -291,6 +291,13 @@ WINDOW_PROOF_REASONS: dict[tuple[str, tuple[str, ...]], str] = {
     ("/api/v1/factory/asks/{ask_id}/more-time", ("POST",)): (
         "keep an Anton agent waiting on the person's question longer, so the agent holds its turn open"
     ),
+    ("/api/v1/factory/asks/{ask_id}/queued-start", ("PUT",)): (
+        "queue the person's Start of a next agent, which then starts by itself"
+    ),
+    ("/api/v1/factory/asks/{ask_id}/queued-start", ("DELETE",)): "cancel the person's queued Start",
+    ("/api/v1/factory/asks/{ask_id}/queued-start/hold", ("PUT",)): (
+        "keep the person's queued Start from starting, and show them a reason of the caller's own"
+    ),
     ("/api/v1/factory/asks/{ask_id}/rules/{index}/source", ("GET",)): "read the original turn of a memory rule card",
     ("/api/v1/factory/asks/{ask_id}/memory-change/diff", ("GET",)): "read the owner's complete memory difference",
     ("/api/v1/factory/memory/repositories", ("GET",)): (

@@ -29,6 +29,7 @@ from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
 )
+from cowork.factory.queued_starts import waiting_by_themselves
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.snapshot import handoffs_under_way
 from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, FACTORY_STOPS, StageStep, default_steps
@@ -199,6 +200,8 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
     ).where(
         ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
         ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS), ~of_sub_session,
+        # A Start that waits by itself for its folder asks nothing of the person.
+        ask.c.ask_id.not_in(waiting_by_themselves(session=session, owner=owner)),
     )
     blocking = tuple_(item.project_id, item.id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work

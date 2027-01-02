@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Self, get_args
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, StrictBool, TypeAdapter, ValidationError, model_validator
 
 from cowork.coding.contracts import ReasoningEffort
 from cowork.factory.linear_contracts import LinearCard, LinearWriteKind
@@ -856,6 +856,80 @@ class AutoAnswer(BaseModel):
     option: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+#: The most a stored launch check may hold once encoded, its detail included.
+LAUNCH_CHECK_MAX_BYTES = 4096
+#: The most launch checks a stored click or hold keeps.
+LAUNCH_CHECKS_MAX = 32
+
+
+class LaunchCheck(BaseModel):
+    """One of desktop main's launch checks as the window showed it. Mirrors cowork's ``LaunchCheck`` in
+    src/shared/factory-launch-checks.ts, whose every variant carries a code, a level and, for some, a detail.
+    Desktop main compares an accepted warning with a fresh one field by field, so the detail comes back as sent."""
+
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    level: Literal["refusal", "wait", "warning"]
+    detail: dict[str, JsonValue] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _fits(self) -> "LaunchCheck":
+        # Encoding also refuses a value the store's own write couldn't encode.
+        if len(self.model_dump_json().encode()) > LAUNCH_CHECK_MAX_BYTES:
+            raise ValueError("launch_check_too_large")
+        return self
+
+
+#: What a queued Start waits on (``queued_starts.QueuedStart``), read from the agent that holds the folder now.
+#: ``turn``: it runs a turn or is about to, waits for the person, or is at a usage limit. ``ready``: the folder is
+#: free. ``background``: its turn ended and a task or cron of its own still runs. ``cut``: it was paused, stopped,
+#: failed or cut partway. ``end_agent``: it is a Codex tab whose turns Cowork can't see. ``other_agent``: another
+#: agent than the one at the click holds the folder. Mirrored in cowork's src/shared/factory-queued-start.ts.
+QueuedStartWait = Literal["turn", "ready", "background", "cut", "end_agent", "other_agent"]
+
+
+class QueuedStartHold(BaseModel):
+    """Why desktop main started no agent for a queued Start, from before its go: the launcher's own refusal code, with
+    the ``go`` of ``go_refused``, a refusal's ``reason``, and the checks of ``checks``."""
+
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    go: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    reason: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    checks: list[LaunchCheck] = Field(default_factory=list, max_length=LAUNCH_CHECKS_MAX)
+
+
+class QueuedStartHolder(BaseModel):
+    session_id: str
+    flow_agent: FlowAgent
+    name: str
+
+
+class QueuedStartClick(BaseModel):
+    """What the queued click chose, which the ask's card shows and a Start from the queue's row sends again."""
+
+    pick: NextStagePick
+    #: The start line the click carried; None where it took the ask's own.
+    start_line: str | None
+    #: The warnings the person went past at the click.
+    warnings: list[LaunchCheck]
+
+
+class QueuedStartView(BaseModel):
+    """An open ask's queued Start as the window shows it (``queued_starts.queued_start_view``)."""
+
+    queued_at: AwareDatetime
+    click: QueuedStartClick
+    waits_on: QueuedStartWait
+    #: The agent that holds the folder now; None when none does, or several do.
+    holder: QueuedStartHolder | None = None
+    #: With ``background``: the running task's command or description, when Claude Code named one.
+    task: str | None = None
+    hold: QueuedStartHold | None = None
+    #: Whether the ask waits on the person. A queue that waits by itself leaves Needs you and every count of it.
+    needs_you: bool
+
+
 # Mirrored by AutoStartHold in Cowork's factory/asks/types.ts.
 AutoStartHold = Literal["kind_own_login", "kind_anton_outside_mindshub"]
 
@@ -918,6 +992,8 @@ class OpenAsk(Ask):
     auto_start_hold: AutoStartHold | None = Field(default=None, exclude_if=lambda value: value is None)
     #: This hand-off used the personal row after skipping a project override.
     auto_start_hold_personal_row: bool = Field(default=False, exclude_if=lambda value: not value)
+    #: A next-agent ask whose Start waits for its folder. Auto offers nothing for it.
+    queued_start: QueuedStartView | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def ask_row(*, ask: Ask, user_id: str, project_id: str, source: str) -> AskRow:
