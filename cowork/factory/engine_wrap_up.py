@@ -1,9 +1,10 @@
 """Give a Code mode engine agent its Stop's wrap-up text from the sidecar, since it has no terminal to type into.
 
-A Stop on a Working engine agent starts its wrap-up attempt ``ready`` (``session_wrap_up.request``), so the
-``request_stops`` call that records the Stop also claims it. After that call commits, the sidecar takes the grant
-as desktop main does for a terminal, and queues ``WRAP_UP_TEXT`` at the head of Code's queue with ``queue_turn``, so
-it runs as the very next turn, ahead of instructions the user queued earlier. The submission's
+The person's Pause first cancels the running turn (``wrap_up_interrupt``), and the stop-ready poll claims the text once
+that turn ended. A Pause that a close or a Replace asks for starts its attempt ``ready`` (``session_wrap_up.request``), so
+the write that records it also claims it. After the claim commits, the sidecar takes the grant as desktop main does for
+a terminal, and queues ``WRAP_UP_TEXT`` at the head of Code's queue with ``queue_turn``, so it runs as the very next
+turn, ahead of instructions the user queued earlier. The submission's
 ``wrap_up_attempt_id`` marks that turn's "Agent started" (``cowork.coding.turns.TurnExecutor``), which
 ``engine_event_map`` maps to a turn opened by "wrap_up". With no turn running, the text starts a new turn instead.
 Code runs neither the queue nor a pending go's build turn after the wrap-up turn, and the go waits for Resume.
@@ -122,15 +123,15 @@ def _withdraw_queued_text(*, db_uri: str, session_id: str) -> None:
 
 
 def _engine_wrap_up(*, command: StopCommand) -> bool:
-    return command.harness == "codex_engine" and command.how == "wrap_up"
+    return command.harness == "codex_engine" and command.how == "wrap_up" and command.step == "note"
 
 
 def deliver_engine_wrap_ups(*, db_uri: str, owner: str, batch: StopBatch) -> StopBatch:
     """Give each engine agent whose wrap-up the batch claimed its text, and return the batch desktop main gets,
-    which holds no engine wrap-up. ``stop_commands.request_stops`` calls this after its transaction commits."""
+    which holds no engine wrap-up's text. ``stop_commands.request_stops`` calls this after its transaction commits."""
     for command in batch.commands:
         if _engine_wrap_up(command=command):
             _deliver(db_uri=db_uri, owner=owner, command=command)
-        elif command.harness == "codex_engine":
+        elif command.harness == "codex_engine" and command.how == "now":
             _withdraw_queued_text(db_uri=db_uri, session_id=command.session_id)
     return batch.model_copy(update={"commands": [c for c in batch.commands if not _engine_wrap_up(command=c)]})

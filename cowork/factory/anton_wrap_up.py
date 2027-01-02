@@ -1,7 +1,8 @@
 """Give an Anton agent its Stop's wrap-up text from the sidecar, since its chat has no terminal to type into.
 
-A Stop on a Working Anton agent waits for the agent's reply to end (``session_wrap_up.request``). Desktop main's
-stop-ready poll then claims the ready wrap-up. Once that ``request_stops`` call commits, the sidecar takes the grant
+The text waits for the agent's reply to end. The person's Pause cancels that reply first (``wrap_up_interrupt``), and a
+close or a Replace lets it finish (``session_wrap_up.request``). Desktop main's stop-ready poll then claims the ready
+wrap-up. Once that ``request_stops`` call commits, the sidecar takes the grant
 as desktop main does for a terminal, and starts the chat's next turn on ``WRAP_UP_TEXT`` in this process. The turn
 runs as the person's own send in the agent's chat would run: interactive, on Anton with the agent's model and effort,
 and as the desktop's local principal. The handler's ``wrap_up_attempt_id`` reaches the turn's ``TurnContext``
@@ -160,17 +161,17 @@ def _cancel_turn_the_key_misses(*, command: StopCommand) -> None:
 
 
 def _anton_wrap_up(*, command: StopCommand) -> bool:
-    return command.harness == _ANTON and command.how == "wrap_up"
+    return command.harness == _ANTON and command.how == "wrap_up" and command.step == "note"
 
 
 def deliver_anton_wrap_ups(*, db_uri: str, owner: str, batch: StopBatch,
                            agent_warmup: asyncio.Task | None = None) -> StopBatch:
     """Start the wrap-up turn of each Anton agent whose wrap-up the batch claimed, and return the batch desktop main
-    gets, which holds no Anton wrap-up. ``stop_commands.request_stops`` calls this after its transaction commits.
+    gets, which holds no Anton wrap-up's text. ``stop_commands.request_stops`` calls this after its transaction commits.
     ``agent_warmup`` is the server's agent runtime start, None where the server started it before serving."""
     for command in batch.commands:
         if _anton_wrap_up(command=command):
             _deliver(db_uri=db_uri, owner=owner, command=command, agent_warmup=agent_warmup)
-        elif command.harness == _ANTON:
+        elif command.harness == _ANTON and command.how == "now":
             _cancel_turn_the_key_misses(command=command)
     return batch.model_copy(update={"commands": [c for c in batch.commands if not _anton_wrap_up(command=c)]})

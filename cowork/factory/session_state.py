@@ -17,6 +17,7 @@ from pydantic import (
     AwareDatetime, BaseModel, ConfigDict, Field, JsonValue, NonNegativeInt, ValidationError, computed_field, model_validator,
 )
 
+from cowork.factory import wrap_up_interrupt
 from cowork.factory.ask_records import opened_ahead
 from cowork.factory.contract import (
     HOSTED_HARNESSES, ClaudeTrustWaitFolder, LaunchFailedReason, SessionState, StopHow, WrapUpCause,
@@ -74,6 +75,8 @@ LineCode = Literal[
     "stopping_wrap_up", "stop_wrap_up_waits_ask", "stop_wrap_up_waits_limit", "stop_wrap_up_unfinished",
     "stopped_wrote_note", "stopped_no_note", "stop_wrap_up_waits_draft", "stop_wrap_up_typed_not_sent",
     "stop_wrap_up_waits_outside",
+    # The step before it: the agent's running turn stops (cowork.factory.wrap_up_interrupt).
+    "stopping_turn",
 ]
 
 _GROUPS: dict[SessionState, StateGroup] = {
@@ -486,9 +489,11 @@ class SessionProjection(SessionRow):
         return (self.harness in STREAM_SOURCES and self.stop_attempt is not None
                 and self.stop_attempt.phase == "awaiting_confirmation")
 
-    def for_stop(self, *, how: StopHow, at: datetime) -> "SessionProjection":
-        """Release only the tab's waits. The Inbox owns the asks and their answers independently."""
-        if self.harness not in HOSTED_HARNESSES or not self.blocking_asks:
+    def for_stop(self, *, how: StopHow, at: datetime, stops_turn: bool = False) -> "SessionProjection":
+        """Release only the tab's waits. The Inbox owns the asks and their answers independently. ``stops_turn``: a
+        Pause that stops the running turn, which an open sign-off holds on no harness."""
+        releases = self.harness in HOSTED_HARNESSES or (stops_turn and not self.idle_under_ask)
+        if not releases or not self.blocking_asks:
             return self
         held = {seq: ask for seq, ask in self.blocking_asks.items() if not ask.yields_to_stop(how=how)}
         if held == self.blocking_asks:
@@ -728,7 +733,8 @@ def _ask(row: SessionProjection, event: FactoryEventRow) -> SessionProjection:
             ask_id=ask_id, from_agent_list=event.source == "agent_view", kind=data["kind"], source=event.source,
             tool_use_id=data.get("tool_use_id"), tool_name=data.get("tool_name"),
         )
-        if row.harness in HOSTED_HARNESSES and row.stop_attempt and ask.yields_to_stop(how=row.stop_attempt.how):
+        stop = row.stop_attempt
+        if stop and (row.harness in HOSTED_HARNESSES or stop.step == "interrupt") and ask.yields_to_stop(how=stop.how):
             # The turn can open its sign-off after the click, including while writing the note.
             return row.model_copy(update={"released_asks": {**row.released_asks, event.seq: ask}})
         outstanding[event.seq] = ask
@@ -1130,7 +1136,7 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
         (event.kind in {"turn.ended", "failed", "limit.reached"} and event.source == "hook")
         or (event.kind == "adapter.degraded" and event.source == "otel")
     ):
-        return current
+        return wrap_up_interrupt.earlier_turn_ended(current=current, event=event)
     if event.kind == "tool.used" and event.source == "hook" and _ran_late(event):
         return current
     row = current
@@ -1167,6 +1173,8 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.last_stop_sent_at <= event.at <= row.state_since
             and (row.turn_index is None or reduced.turn_index is not None and reduced.turn_index > row.turn_index)):
         reduced = reduced.model_copy(update={"line_code": "stopped_then_sent", "last_stop_sent_at": None})
+    elif wrap_up_interrupt.wakes_a_paused_agent(current=row, reduced=reduced, event=event):
+        reduced = wrap_up_interrupt.pause_again(current=row, reduced=reduced, event=event)
     elif row.stop_attempt is not None or row.past_stops or kind == "stop.requested":
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):

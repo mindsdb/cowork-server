@@ -72,7 +72,8 @@ def test_a_pause_writes_the_note_before_the_process_ends(desktop, factory_home):
     _card(uri, scope)
     _end(uri, scope, 2)
     listed, = _ready(desktop)["stopped_coordinators"]
-    assert (_stopped(uri), shown(uri, "coord")) == ([("coord", "wrap_up", True)], ENDING)
+    # It keeps reading Pausing until its process ended, so it never reads Working before Paused.
+    assert (_stopped(uri), shown(uri, "coord")) == ([("coord", "wrap_up", True)], ("stopping", "stopping_wrap_up", "stop_now"))
     assert observe(desktop, listed, "process_settled").status_code == 204
     assert shown(uri, "coord") == ("stopped", "stopped_wrote_note", "resume")
 

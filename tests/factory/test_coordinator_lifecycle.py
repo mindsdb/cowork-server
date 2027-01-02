@@ -225,6 +225,22 @@ async def _restore(client, store, agent) -> None:
     assert state_of(store=store, session_id=agent.session_id) == "idle"
 
 
+async def test_replace_lets_a_working_coordinator_finish_its_turn_before_the_note(store):
+    """Only the person's own Pause sends a key to the running turn."""
+    async with _client() as client:
+        agent = await coordinator(client, store, datetime.now(UTC))
+        scope = hook_scope(store=store, agent=agent)
+        append_event(db_uri=store.db_uri, event=ev.Compacted(**scope, data=ev.CompactedData(trigger="auto")))
+        append_event(db_uri=store.db_uri, event=ev.TurnStarted(
+            **scope, data=ev.TurnStartedData(turn_index=2, opened_by="user", prompt="Plan the day"),
+        ))
+        selected = await answer(client, store, await card(client, store), "replace")
+        assert selected.status_code == 200 and selected.json()["commands"] == []
+        append_event(db_uri=store.db_uri, event=ev.TurnEnded(**scope, data=ev.TurnEndedData(turn_index=2, reason="stop")))
+        note, = (await client.post(STOP_READY_PATH, headers=DESKTOP)).json()["commands"]
+        assert (note["session_id"], note["how"], note["step"]) == (agent.session_id, "wrap_up", "note")
+
+
 async def test_replace_on_a_restored_coordinator_names_its_conversation_and_no_turn_and_its_note_finishes_it(store):
     async with _client() as client:
         agent = await coordinator(client, store, datetime.now(UTC))

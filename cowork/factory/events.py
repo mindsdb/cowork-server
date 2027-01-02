@@ -892,6 +892,9 @@ class StopRequestedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
     how: StopHow = "now"
     interrupt_pending: bool = False
+    #: A Pause that stops the running turn before it asks for the note (``cowork.factory.wrap_up_interrupt``). The
+    #: sidecar sets it for the person's own Pause, never for a work item's close or a coordinator's Replace.
+    interrupt_turn: bool = Field(default=False, exclude_if=lambda value: not value)
     #: The person who stopped another person's agent (``cowork.factory.cloud_stops``). The event's ``user_id`` stays the
     #: agent's author. Left out for the author's own Stop, and for one Cowork makes, whose source is the sidecar.
     stopped_by: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
@@ -913,7 +916,8 @@ StopReceiptReason = Literal["draft"]
 
 class StopUpdatedData(EventData):
     attempt_id: str = Field(min_length=1, max_length=128)
-    outcome: Literal["claimed", "force_claimed", "idle_observed", "process_settled"] | StopReceiptOutcome
+    #: ``overdue`` is the sidecar's own: a Pause's running turn, or its note, went past its limit.
+    outcome: Literal["claimed", "force_claimed", "idle_observed", "process_settled", "overdue"] | StopReceiptOutcome
     reason: StopReceiptReason | None = None
 
 

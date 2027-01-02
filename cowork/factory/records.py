@@ -47,11 +47,13 @@ from cowork.factory.models import (
     FactoryEventRow,
     FactoryInterventionRecordRow,
     FactorySessionRecordRow,
+    FactorySessionRow,
     FactoryWorkItemMember,
     FactoryWorkItemRepositoryRow,
     FactoryWorkItemRow,
 )
 from cowork.factory.pr_attribution import RecordBranchFacts
+from cowork.factory.session_state import SessionProjection
 from cowork.factory.work_item_contracts import ConfirmedWorktree, DETACHED_AGENTS, FlowAgent, SourceLink, WorkKind
 from cowork.factory.write_path import read_transaction, write_transaction
 
@@ -586,10 +588,12 @@ def _apply(*, session: Session, event: FactoryEvent, row: FactoryEventRow) -> No
             # counts once. An Esc before the end still counts when its report
             # arrives after the end. A turn Stop already recorded counts once too.
             # An abort Claude Code pins on the system or the session is no
-            # intervention of the user's (``TurnEndedData.by_user``).
+            # intervention of the user's (``TurnEndedData.by_user``). A Pause
+            # counts once, as the stop that ends it.
             if (
                 event.data.reason == "interrupt" and event.data.by_user is not False
                 and (record.ended_at is None or at < record.ended_at)
+                and not _pausing(session=session, session_id=session_id)
                 and not _already_stopped(session=session, session_id=session_id, turn_index=event.data.turn_index)
             ):
                 _add_intervention(
@@ -1055,6 +1059,13 @@ def _waits_on_an_ask(*, session: Session, session_id: str, at: datetime) -> bool
         FactoryEventRow.session_id == session_id, FactoryEventRow.kind == "ask.returned", FactoryEventRow.at <= at,
         col(FactoryEventRow.data)["ask_id"].as_string().in_(ahead),
     ).limit(1)).first() is not None
+
+
+def _pausing(*, session: Session, session_id: str) -> bool:
+    """Whether the person's Pause is under way for the agent, so its key ended the turn."""
+    stored = session.get(FactorySessionRow, session_id)
+    attempt = SessionProjection.model_validate(stored.projection).stop_attempt if stored is not None else None
+    return attempt is not None and attempt.interrupt_turn
 
 
 def _already_stopped(*, session: Session, session_id: str, turn_index: int) -> bool:

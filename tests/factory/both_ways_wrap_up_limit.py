@@ -11,7 +11,7 @@ Desktop main's own half, which types the text into a restored Claude Code tab, h
 src/main/factory/agent-stop.test.ts: a reducer run shows nothing of it.
 
 This module runs unchanged at the base, so it imports nothing the change adds. To capture a base, export the commit
-with ``git archive``, copy this file into its tests/factory, and run it there as a test file with
+with ``git archive``, copy this file and waiting_pause.py into its tests/factory, and run it there as a test file with
 WRAP_UP_LIMIT_BOTH_WAYS_CAPTURE naming the fixture's path and WRAP_UP_LIMIT_BOTH_WAYS_COMMIT the full commit.
 """
 
@@ -30,6 +30,7 @@ from cowork.factory.event_stream import append_event
 from cowork.factory.models import FactoryEventRow, FactorySessionRow
 from tests.factory.test_engine_wrap_up import code  # noqa: F401 - fixture
 from tests.factory.test_stop_commands import HEADERS, agent, desktop  # noqa: F401 - desktop is a fixture
+from tests.factory.waiting_pause import waiting_pause
 
 CAPTURE_VAR = "WRAP_UP_LIMIT_BOTH_WAYS_CAPTURE"
 COMMIT_VAR = "WRAP_UP_LIMIT_BOTH_WAYS_COMMIT"
@@ -75,6 +76,10 @@ class World:
         return agent(self.uri, name, state=state, harness=harness)
 
     def stop(self, name: str, how: str = "wrap_up") -> list[dict]:
+        """A Stop, or a Pause that lets the running turn end, which is the one whose text this table times."""
+        if how == "wrap_up":
+            batch = waiting_pause(uri=self.uri, session_id=name, at=self.at)
+            return batch.model_dump(mode="json")["commands"]
         response = self.client.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": name, "how": how})
         assert response.status_code == 200, response.text
         return response.json()["commands"]
@@ -85,7 +90,8 @@ class World:
         return next((command for command in commands if command["session_id"] == name), None)
 
     def receipt(self, command: dict, outcome: str, *, reason: str | None = None) -> None:
-        reasons = {"reason": reason} if reason is not None else {}
+        # A command names its step since a Pause has two.
+        reasons = {key: value for key, value in (("reason", reason), ("step", command.get("step"))) if value is not None}
         response = self.client.post(STOP_OBSERVATION_PATH, headers=HEADERS, json={
             "session_id": command["session_id"], "attempt_id": command["attempt_id"], "outcome": outcome,
             "at": self.at.isoformat(), **reasons,

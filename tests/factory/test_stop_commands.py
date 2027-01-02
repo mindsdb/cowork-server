@@ -62,7 +62,8 @@ def agent(uri, name, *, owner="owner", state="working", harness="claude_code"):
 
 
 def observe(client, command, outcome, *, at=None, reason=None):
-    reasons = {"reason": reason} if reason is not None else {}
+    # A receipt names its command's step, as desktop main's does.
+    reasons = {key: value for key, value in (("reason", reason), ("step", command.get("step"))) if value is not None}
     return client.post(STOP_OBSERVATION_PATH, headers=HEADERS, json={
         "session_id": command["session_id"], "attempt_id": command["attempt_id"],
         "outcome": outcome, "at": at or datetime.now(UTC).isoformat(), **reasons,

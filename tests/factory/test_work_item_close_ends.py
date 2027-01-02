@@ -103,6 +103,23 @@ async def _stop_now(client, session_id: str) -> None:
     assert reply.status_code == 200, reply.text
 
 
+async def test_a_close_lets_a_working_agent_finish_its_turn_before_the_note(
+    api, body, factory_home, factory_work_item_project,
+):
+    """Only the person's own Pause sends a key to the running turn."""
+    uri = factory_home.db_uri
+    async with api as client:
+        item_id, sid = await _start_item(client, body, "feature")
+        scope = _scope(factory_work_item_project, item_id, sid)
+        _turn(uri, scope, 1)
+        await _close(client, item_id, stop=[sid])
+        assert _row(uri, sid)["stop_attempt"]["phase"] == "awaiting_turn_end"
+        assert (await _ready(client))["commands"] == []
+        _end(uri, scope, 1)
+        note, = (await _ready(client))["commands"]
+        assert (note["how"], note["step"]) == ("wrap_up", "note")
+
+
 async def test_close_ends_an_agent_stopped_before_it_once_the_toast_is_gone(
     api, body, factory_home, factory_work_item_project,
 ):

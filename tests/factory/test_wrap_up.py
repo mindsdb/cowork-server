@@ -1,5 +1,6 @@
-"""Stop's wrap-up on a Claude Code agent: Stopping until the running turn ends, one typing of the fixed text,
-and Stopped when the turn it opened ends (cowork.factory.session_wrap_up)."""
+"""A Pause's note on a Claude Code agent: Stopping until the running turn ends, one typing of the fixed text,
+and Stopped when the turn it opened ends (cowork.factory.session_wrap_up). The key that ends the running turn first is
+in test_wrap_up_interrupt.py; here the turn mostly ends on its own before that key goes."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -13,6 +14,7 @@ from cowork.factory.models import FactoryEventRow, FactorySessionRow, FactoryTur
 from cowork.factory.records import launch_pick
 from cowork.factory.session_resume import preview_resume
 from tests.factory.test_stop_commands import HEADERS, agent, desktop, observe  # noqa: F401  (fixture)
+from tests.factory.waiting_pause import waiting_pause
 
 
 @pytest.fixture
@@ -110,11 +112,13 @@ def _answer(uri: str, scope: dict, ask_id: str) -> None:
     )))
 
 
-def test_stop_holds_a_working_agent_until_its_turn_ends_then_types_once_and_stops_with_its_note(desktop, factory_home):
+def test_a_pause_that_waits_holds_a_working_agent_until_its_turn_ends_then_types_once_and_stops_with_its_note(
+    desktop, factory_home,
+):
     uri = factory_home.db_uri
     scope = agent(uri, "build")
-    reply = _stop(desktop, "build")
-    assert reply["commands"] == [] and reply["pending"] is True
+    assert waiting_pause(uri=uri, session_id="build").commands == []
+    assert _ready(desktop)["pending"] is True
     row = _row(uri, "build")
     assert (row["state"], row["line_code"], row["action_code"]) == ("stopping", "stopping_wrap_up", "stop_now")
     assert _ready(desktop)["commands"] == []
@@ -166,7 +170,7 @@ def test_a_limit_during_the_wrap_up_waits_then_the_turn_end_types_the_text(deskt
     else:
         _turn(uri, scope, turn, opened_by="peer_message", prompt="hi")
     row = _row(uri, "held")
-    assert (row["state"], row["line_code"], row["stop_pending"]) == ("stopping", "stopping_wrap_up", None)
+    assert (row["state"], row["line_code"], row["stop_pending"]) == ("stopping", "stopping_turn", None)
     _end(uri, scope, turn)
     _type_once(desktop, uri, scope, turn + 1)
     _card(uri, scope)
@@ -183,7 +187,7 @@ def test_a_permission_ask_during_the_wrap_up_moves_the_row_to_needs_you_and_the_
     assert (row["state"], row["line_code"], row["stop_pending"]) == ("needs_you", "stop_wrap_up_waits_ask", "wrap_up")
     _answer(uri, scope, "ask-1")
     row = _row(uri, "asker")
-    assert (row["state"], row["line_code"]) == ("stopping", "stopping_wrap_up")
+    assert (row["state"], row["line_code"]) == ("stopping", "stopping_turn")
     _end(uri, scope, 1)
     _type_once(desktop, uri, scope, 2)
     _card(uri, scope)
@@ -243,11 +247,12 @@ def test_pause_all_writes_one_note_with_the_sign_off_open(*, desktop, factory_ho
     row = _row(uri, "signer")
     assert (row["state"], row["action_code"]) == ("stopping", "stop_now")
     if timing != "idle":
-        assert commands == [] and _ready(desktop)["commands"] == []
+        key, = commands
+        assert key["step"] == "interrupt" and _ready(desktop)["commands"] == []
         _end(uri, scope, 1)
         commands = _ready(desktop)["commands"]
     command, = commands
-    assert command["how"] == "wrap_up"
+    assert (command["how"], command["step"]) == ("wrap_up", "note")
     assert observe(desktop, command, "authorized").status_code == 204
     assert observe(desktop, command, "dispatched").status_code == 204
     _turn(uri, scope, 2, opened_by="wrap_up", prompt=WRAP_UP_TEXT)
@@ -393,7 +398,8 @@ def test_a_turn_that_starts_while_the_text_waits_for_a_turn_end_becomes_the_one_
     _turn(uri, scope, 2)
     _end(uri, scope, 2, background=1)
     assert _phase(uri, "build") == "pending_outside"
-    _turn(uri, scope, 3, opened_by="task_notification")
+    # A turn that opens by itself gets the Pause's key (test_wrap_up_interrupt.py); the person's own prompt runs on.
+    _turn(uri, scope, 3)
     assert (_phase(uri, "build"), _row(uri, "build")["stop_attempt"]["turn_index"]) == ("awaiting_turn_end", 3)
     _turn(uri, scope, 4)
     assert _row(uri, "build")["stop_attempt"]["turn_index"] == 4
@@ -488,10 +494,11 @@ def test_another_sessions_turn_leaves_a_text_typed_but_not_sent_waiting_for_its_
 ):
     """Another session's message, or a finished background task's notice, sent none of the text, so the agent wasn't
     asked for its note yet. Its first turn starts after the receipt, or while desktop main holds the grant
-    (``opened``), and can end before the receipt (``ended``)."""
+    (``opened``), and can end before the receipt (``ended``). The person's own Pause sends a turn that starts before the
+    grant a key instead (test_wrap_up_interrupt.py)."""
     uri = factory_home.db_uri
     scope = agent(uri, "build")
-    _stop(desktop, "build")
+    waiting_pause(uri=uri, session_id="build")
     _end(uri, scope, 1)
     command, = _ready(desktop)["commands"]
     for phase in ("claimed", "authorized", "typed_not_sent"):
@@ -538,7 +545,7 @@ def test_the_users_own_turn_during_the_typing_ends_a_text_typed_but_not_sent(des
 def test_another_sessions_turn_during_a_typing_that_wrote_nothing_makes_the_text_wait_for_its_end(desktop, factory_home):
     uri = factory_home.db_uri
     scope = agent(uri, "build")
-    _stop(desktop, "build")
+    waiting_pause(uri=uri, session_id="build")
     _end(uri, scope, 1)
     command, = _ready(desktop)["commands"]
     assert observe(desktop, command, "authorized").status_code == 204
@@ -658,7 +665,7 @@ def test_stop_all_wraps_up_working_rows_stops_idle_ones_and_holds_a_limited_one(
     append_event(db_uri=uri, event=events.LimitReached(**limited, source="hook", data=events.LimitReachedData()))
     response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
     assert response.status_code == 200, response.text
-    assert response.json()["commands"] == []
+    assert [(c["session_id"], c["step"]) for c in response.json()["commands"]] == [("working", "interrupt")]
     assert _row(uri, "working")["state"] == "stopping"
     assert _row(uri, "idle")["state"] == "stopped"
     row = _row(uri, "limited")
@@ -683,12 +690,11 @@ def test_stop_all_holds_a_row_that_needs_you_and_one_waiting_outside_without_typ
     assert _stopped(uri) == []
 
 
-def test_stop_on_a_working_anton_agent_waits_for_its_reply_and_stop_all_wraps_up_anton_agents_too(desktop, factory_home):
+def test_a_pause_that_waits_holds_a_working_anton_agent_and_pause_all_stops_the_turns_of_the_others(desktop, factory_home):
     """cowork.factory.anton_wrap_up gives the text once the reply ends (tests/factory/test_anton_wrap_up.py)."""
     uri = factory_home.db_uri
     agent(uri, "anton", harness="anton")
-    reply = _stop(desktop, "anton")
-    assert (reply["commands"], reply["pending"]) == ([], True)
+    assert waiting_pause(uri=uri, session_id="anton").commands == []
     row = _row(uri, "anton")
     assert (row["state"], row["line_code"], row["action_code"]) == ("stopping", "stopping_wrap_up", "stop_now")
     assert (row["stop_attempt"]["how"], row["stop_attempt"]["phase"]) == ("wrap_up", "awaiting_turn_end")
@@ -696,7 +702,9 @@ def test_stop_on_a_working_anton_agent_waits_for_its_reply_and_stop_all_wraps_up
     agent(uri, "build")
     response = desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS, json={"how": "wrap_up"})
     assert response.status_code == 200, response.text
-    assert response.json()["commands"] == []
+    assert [(c["session_id"], c["step"]) for c in response.json()["commands"]] == [
+        ("build", "interrupt"), ("other-anton", "interrupt"),
+    ]
     for name in ("other-anton", "build"):
         assert (_row(uri, name)["state"], _row(uri, name)["stop_attempt"]["how"]) == ("stopping", "wrap_up"), name
 

@@ -1335,10 +1335,19 @@ StopHow = Literal["now", "wrap_up"]
 #: wrote its note: its Stop hook listed background tasks or recurring session crons, or it set a wait with
 #: ``waiting_set``. Before the text went in, once ``session_wrap_up.WRAP_UP_LIMIT`` passed: a dialog held the
 #: agent's terminal, Cowork found no terminal or agent-list row for it, or the text wasn't given for another reason,
-#: on any harness. Mirrored as WRAP_UP_CAUSES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts.
-WrapUpCause = Literal["background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed"]
-#: The fixed text Stop types into an agent once its running turn ends, queues for a Code mode engine agent, and sends
-#: as an Anton agent's next turn.
+#: on any harness. While a Pause stops the turn (``wrap_up_interrupt.INTERRUPT_LIMIT``): the turn still runs
+#: (``turn_running``), a dialog holds the terminal (``turn_dialog``), or Cowork found no terminal or agent-list row
+#: (``turn_no_row``). While the agent writes its note, once ``session_wrap_up.NOTE_LIMIT`` passed: ``note_running``.
+#: Mirrored as WRAP_UP_CAUSES in cowork's src/renderer/cowork/factory/inbox/inboxModel.ts.
+WrapUpCause = Literal[
+    "background_tasks", "recurring_crons", "waiting_set", "dialog", "no_row", "not_typed",
+    "turn_running", "turn_dialog", "turn_no_row", "note_running",
+]
+#: What a Pause does now: stop the agent's running turn with a key (``interrupt``), or ask for its note (``note``).
+#: Mirrored as StopStep in cowork's src/shared/factory-contract.ts.
+StopStep = Literal["interrupt", "note"]
+#: The fixed text a Pause types into an agent once no turn runs, queues for a Code mode engine agent, and sends as an
+#: Anton agent's next turn.
 #: The wrap-up turn is recognized by this exact text, so it stays English and never enters a locale catalog.
 #: Mirrored as WRAP_UP_TEXT in cowork's src/shared/factory-contract.ts.
 WRAP_UP_TEXT = "Write your resume card, then stop."

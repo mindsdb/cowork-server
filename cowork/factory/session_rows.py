@@ -19,6 +19,7 @@ from cowork.factory.session_launches import (
 )
 from cowork.factory.session_state import LineArguments, SessionProjection, SessionRow, SessionState, reduce_session
 from cowork.factory.session_stops import confirmation, forget_stop, signal_attempt
+from cowork.factory.session_wrap_up import STOPPED_LINES
 from cowork.factory.session_wrap_up import confirmation as wrap_up_confirmation
 from cowork.factory.work_item_contracts import FlowAgent
 from cowork.factory.write_path import read_transaction
@@ -239,9 +240,11 @@ def _public_row(*, session: Session, stored: FactorySessionRow) -> SessionRow:
     # to read their existing mail without marking it read or appending retrospective events.
     row = SessionRow.model_validate(stored.projection)
     if stored.projection.get("ending_process") is not None:
-        # The coordinator stopped and its process still ends, so the row doesn't read Stopped or offer Resume yet.
+        # The coordinator stopped and its process still ends, so the row doesn't read Stopped or offer Resume yet. One
+        # that a Pause stopped keeps reading Pausing until then.
+        line, action = ("stopping_wrap_up", "stop_now") if row.line_code in STOPPED_LINES else ("stopping_now", None)
         row = row.model_copy(update={
-            "state": "stopping", "line_code": "stopping_now", "line_args": LineArguments(), "action_code": None,
+            "state": "stopping", "line_code": line, "line_args": LineArguments(), "action_code": action,
         })
     if "unread_mail" not in stored.projection:
         from cowork.factory.mail_wake import legacy_mail_fields
