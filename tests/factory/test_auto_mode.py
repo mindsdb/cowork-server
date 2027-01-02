@@ -20,6 +20,7 @@ from cowork.coding.store import CodingStore
 from cowork.common.encryption import UnopenableSettingError
 from cowork.common.paths import desktop_coding_root
 from cowork.common.settings import runtime_credential
+from cowork.common.settings.app_settings import get_app_settings
 from cowork.db import session as db_session
 from cowork.db.scoped import LOCAL_SCOPE
 from cowork.dev_setup import run_dev_setup
@@ -62,6 +63,7 @@ from cowork.factory.suggested_picks import read_anton_on_mindshub
 from cowork.factory.work_item_contracts import FLOW_AGENT_LABELS, FlowAgent, WorkItemCreate
 from cowork.factory.work_items import create_work_item_in_transaction, get_work_item
 from cowork.factory.write_path import read_transaction, write_transaction
+from cowork.harnesses.anton_harness import settings as anton_settings
 from cowork.services.settings import SettingService
 from tests.factory import test_anton_launch, test_start_box
 from tests.factory.both_ways_auto import Bench, _propose, plant
@@ -240,12 +242,17 @@ def mindshub_signed_in():
     runtime_credential.clear_minds_credential()
 
 
+def _set_anton_holds_writes(monkeypatch, *, can: bool) -> None:
+    monkeypatch.setattr(anton_settings, "asks_before_outside_writes", lambda: can)
+
+
 @pytest.fixture
 def anton_writes_ask(monkeypatch):
-    """Anton's write approval is on and holds every write, so each Anton agent asks before it writes, as Auto
-    needs before it starts one."""
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL", "true")
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "all")
+    """The installed Anton can hold a write outside Cowork, whichever build the tests run on, its check is taken to
+    find each one, and questions are on, as Auto needs before it starts an Anton agent. As it ships, the check isn't
+    (``WRITE_APPROVALS``)."""
+    _set_anton_holds_writes(monkeypatch, can=True)
+    monkeypatch.setattr(anton_settings, "WRITE_CHECK_FINDS_EVERY_WRITE", True)
 
 
 def anton_on_own_key(home) -> None:
@@ -1120,45 +1127,53 @@ async def test_a_general_work_item_in_auto_starts_answer_on_its_shipped_anton_ro
 
 
 class WriteApprovalCase(NamedTuple):
-    """Anton's write approval as the server's environment sets it, how the next-agent card shows it (None for
-    settings anton can't read), and whether Auto starts an Anton agent under it."""
+    """Whether the installed Anton can hold a write outside Cowork, whether the server has questions on, the server's
+    own ANTON_WRITE_APPROVAL and ANTON_WRITE_APPROVAL_UNCHECKED, and whether Anton's check is taken to find every
+    write; then what the next-agent card carries (None for an Anton that can't hold one), and whether Auto starts an
+    Anton agent."""
 
     case: str
-    approval: str
-    unchecked: str
+    can_hold: bool
+    questions_on: bool
+    server_setting: tuple[str, str]
+    finds_every_write: bool
     shown: AntonWriteApproval | None
     starts: bool
 
 
-#: Only write approval on with ``all`` holds every write for a card, those in code the write check can't read
-#: included. ``own`` lets a later cell's unchecked write run with no card.
+#: A Factory agent asks before a write outside Cowork whatever the server's own setting says. Auto leaves an Anton
+#: start to the person where Anton's check may miss one, as it ships, where Anton can't hold one, and where the server
+#: can't ask.
 WRITE_APPROVALS: list[WriteApprovalCase] = [
-    WriteApprovalCase("write approval on, holding every write", "true", "all",
+    WriteApprovalCase("the server's own setting is off", True, True, ("false", "all"), True,
                       AntonWriteApproval(on=True, unchecked="all"), True),
-    WriteApprovalCase("write approval on, letting some unchecked writes run", "true", "own",
-                      AntonWriteApproval(on=True, unchecked="own"), False),
-    WriteApprovalCase("write approval off", "false", "all", AntonWriteApproval(on=False, unchecked="all"), False),
-    WriteApprovalCase("write approval unreadable", "maybe", "all", None, False),
-    WriteApprovalCase("unchecked writes unreadable", "true", "maybe", None, False),
+    WriteApprovalCase("the server's own setting lets some writes run", True, True, ("true", "own"), True,
+                      AntonWriteApproval(on=True, unchecked="all"), True),
+    WriteApprovalCase("as it ships", True, True, ("true", "all"), anton_settings.WRITE_CHECK_FINDS_EVERY_WRITE,
+                      AntonWriteApproval(on=True, unchecked=None), False),
+    WriteApprovalCase("questions are off", True, False, ("true", "all"), True,
+                      AntonWriteApproval(on=False, unchecked="all"), False),
+    WriteApprovalCase("Anton can't hold a write outside Cowork", False, True, ("true", "all"), True, None, False),
 ]
 
 
 def _set_write_approval(monkeypatch, case: WriteApprovalCase) -> None:
-    """Set Anton's write approval in the environment, which anton's settings read over any .env file."""
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL", case.approval)
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", case.unchecked)
+    _set_anton_holds_writes(monkeypatch, can=case.can_hold)
+    monkeypatch.setattr(anton_settings, "WRITE_CHECK_FINDS_EVERY_WRITE", case.finds_every_write)
+    monkeypatch.setattr(get_app_settings(), "ask_user_enabled", case.questions_on)
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL", case.server_setting[0])
+    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", case.server_setting[1])
 
 
 @pytest.mark.parametrize("case", WRITE_APPROVALS, ids=[case.case for case in WRITE_APPROVALS])
-async def test_auto_starts_an_anton_writer_only_while_antons_write_approval_holds_every_write(
+async def test_auto_starts_an_anton_writer_only_where_each_write_outside_cowork_asks(
     anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
     case,
 ):
-    """Build, which writes code, opens on the person's own Anton picks. Anton asks before each write only while its
-    write approval is on and holds every cell whose code its check can't read, so Auto starts Build only then, as it
-    starts a Codex · MindsHub writer only while its writes ask. The card shows the setting as the snapshot read it.
-    Otherwise, and while it can't be read, the route refuses Auto's start, makes no branch and writes no line, and
-    the person's click starts it."""
+    """Build, which writes code, opens on the person's own Anton picks. Auto starts it only where Anton is known to
+    hold each write outside Cowork and the server can ask, as it starts a Codex · MindsHub writer only while its writes ask. The card
+    carries both. Otherwise the route refuses Auto's start, makes no branch and writes no line, and the person's click
+    is recorded."""
     checkout = _repository(tmp_path, add_work_item_project_resources)
     _set_write_approval(monkeypatch, case)
     async with api as client:
@@ -1181,12 +1196,12 @@ async def test_auto_starts_an_anton_writer_only_while_antons_write_approval_hold
 
 
 @pytest.mark.parametrize("case", WRITE_APPROVALS, ids=[case.case for case in WRITE_APPROVALS])
-async def test_auto_starts_answer_on_anton_only_while_antons_write_approval_holds_every_write(
+async def test_auto_starts_answer_on_anton_only_where_each_write_outside_cowork_asks(
     mindshub_signed_in, api, body, factory_home, monkeypatch, case,
 ):
-    """Answer writes no code, but an Anton cell can still change connected data or a file, so Auto starts Answer on
-    Anton only while Anton's write approval holds every write, as it starts Build. Otherwise, and while it can't be
-    read, the route refuses Auto's start and writes no line, and the person's click starts it."""
+    """Answer writes no code, but an Anton cell can still change something outside Cowork, so Auto starts Answer on
+    Anton only where it starts Build. Otherwise the route refuses Auto's start and writes no line, and the person's
+    click is recorded."""
     _set_write_approval(monkeypatch, case)
     async with api as client:
         item_id, ask_id = await _auto_next_ask(client, body, factory_home, own=OWN_ANTON)
@@ -1207,7 +1222,7 @@ async def test_auto_starts_answer_on_anton_only_while_antons_write_approval_hold
 async def test_autos_approval_of_an_anton_builds_plan_names_its_effort_and_no_ultracode(
     anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
 ):
-    """Auto starts Build on the person's Anton on MindsHub, while Anton's write approval holds every write, and
+    """Auto starts Build on the person's Anton on MindsHub, where each write outside Cowork asks, and
     Build splits its plan. Auto approves the plan, and its log line names the high effort Build launched at and no
     Ultracode, which only Claude Code takes, though Build's launch records Ultracode off."""
     _repository(tmp_path, add_work_item_project_resources)
@@ -1350,12 +1365,12 @@ async def test_open_anton_hand_off_explains_the_current_keyless_provider(
         assert (refused.status_code, refused.json()) == (409, {"reason": "auto_declined"})
 
 
-def _write_approval_off(home, item_id: str, ask_id: str, monkeypatch) -> None:
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL", "false")
+def _questions_off(home, item_id: str, ask_id: str, monkeypatch) -> None:
+    monkeypatch.setattr(get_app_settings(), "ask_user_enabled", False)
 
 
-def _unchecked_writes_run(home, item_id: str, ask_id: str, monkeypatch) -> None:
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "own")
+def _anton_cant_hold_writes(home, item_id: str, ask_id: str, monkeypatch) -> None:
+    _set_anton_holds_writes(monkeypatch, can=False)
 
 
 def _onto_own_key(home, item_id: str, ask_id: str, monkeypatch) -> None:
@@ -1387,15 +1402,15 @@ class GoChange(NamedTuple):
     suggested_harness: str | None = None
 
 
-#: The go check refuses Build or Answer when Anton's write approval stops holding every write. It also refuses
+#: The go check refuses Build or Answer once a write outside Cowork can no longer ask. It also refuses
 #: a go on a personal sign-in or key, whether the kind row or a suggestion picked the harness.
 CHANGED_BEFORE_LAUNCH: list[GoChange] = [
-    GoChange("Anton's write approval turned off before Build launched", "feature", OWN_ANTON, "build",
-             _write_approval_off, "anton", "go_auto_skips_asks", "permission_changed"),
-    GoChange("Anton's write approval turned off before Answer launched", "general", OWN_ANTON, "answer",
-             _write_approval_off, "anton", "go_auto_skips_asks", "permission_changed"),
-    GoChange("Anton came to let unchecked writes run before Build launched", "feature", OWN_ANTON, "build",
-             _unchecked_writes_run, "anton", "go_auto_skips_asks", "permission_changed"),
+    GoChange("questions turned off before Build launched", "feature", OWN_ANTON, "build",
+             _questions_off, "anton", "go_auto_skips_asks", "permission_changed"),
+    GoChange("questions turned off before Answer launched", "general", OWN_ANTON, "answer",
+             _questions_off, "anton", "go_auto_skips_asks", "permission_changed"),
+    GoChange("Anton came to be one that can't hold a write before Build launched", "feature", OWN_ANTON, "build",
+             _anton_cant_hold_writes, "anton", "go_auto_skips_asks", "permission_changed"),
     GoChange("Anton moved onto the person's own key before Answer launched", "general", OWN_ANTON, "answer",
              _onto_own_key, "anton", "go_auto_own_login", "own_login_changed"),
     GoChange("suggested Anton moved outside MindsHub before Answer launched", "general", OWN_MINDSHUB, "answer",
@@ -1412,14 +1427,12 @@ REOPENED_BECAUSE = {
 
 @pytest.mark.parametrize("go_change", CHANGED_BEFORE_LAUNCH, ids=[change.case for change in CHANGED_BEFORE_LAUNCH])
 async def test_autos_go_opens_again_when_its_harness_or_write_approval_changes_before_it_launches(
-    anton_go, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
+    anton_go, anton_writes_ask, mindshub_signed_in, api, body, factory_home, tmp_path, add_work_item_project_resources, monkeypatch,
     go_change,
 ):
-    """The go check reads again whether Auto's go runs on MindsHub and whether an Anton agent's write approval asks
-    before each write. A go Auto recorded that no longer stands is refused, its ask opens again for the person's own
+    """The go check reads again whether Auto's go runs on MindsHub and whether an Anton agent asks before each write
+    outside Cowork. A go Auto recorded that no longer stands is refused, its ask opens again for the person's own
     Start with the reason, and Auto's log says the agent did not start, and why."""
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL", "true")
-    monkeypatch.setenv("ANTON_WRITE_APPROVAL_UNCHECKED", "all")
     if go_change.flow_agent == "build":
         _repository(tmp_path, add_work_item_project_resources)
     async with api as client:

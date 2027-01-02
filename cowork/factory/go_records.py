@@ -148,9 +148,9 @@ class AutoGoNeedsClick(GoNotRecorded, ValueError):
 def auto_needs_click(*, project_id: str, pick: GoPick) -> bool:
     """Whether Auto's go on ``pick`` waits on the user's click because its agent could write without asking:
     Claude · MindsHub while the hosted Claude setting or the permission pick skips asks, or the setting can't be
-    read, and any Anton agent while Anton's write approval doesn't hold every write or can't be read
-    (``AntonWriteApproval.holds_every_write``). An Anton agent that writes no code can still run a cell that
-    changes connected data or a file, so it needs write approval too."""
+    read, and any Anton agent where its writes outside Cowork don't each wait on a card
+    (``AntonWriteApproval.holds_every_write``). An Anton agent that writes no code can still run a cell that changes
+    something there."""
     if pick.harness == "anton":
         approval = anton_write_approval()
         return approval is None or not approval.holds_every_write

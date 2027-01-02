@@ -1599,7 +1599,7 @@ GoRefusal = Literal[
     # Anton while the person's settings run Anton on their own provider key.
     "go_auto_own_login",
     # 409: hosted Claude skips asks, or Auto could not read the project's hosted Claude settings; or, for an Anton
-    # writer, Anton's write approval is off or can't be read.
+    # agent, the server has questions off or Anton's write check can miss a write outside Cowork.
     "go_auto_skips_asks",
     # 409: the go's pick is a harness or launch mode this build can't launch.
     "go_unsupported",

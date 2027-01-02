@@ -41,6 +41,7 @@ from cowork.streaming.buffer import FileStreamBuffer
 from cowork.streaming.registry import RunRegistry, TurnLifecycle
 from tests._fakes import opens
 from tests._turn_hooks import WRITE_WAIT_SECONDS, isolated_hooks
+from tests._turns import build_factory_turns_on_an_older_anton
 
 pytestmark = pytest.mark.asyncio
 
@@ -74,6 +75,7 @@ def conversation_id(monkeypatch) -> str:
     )
     monkeypatch.setattr("cowork.common.settings.user_settings.get_user_settings", lambda: settings)
     monkeypatch.setattr(harness, "build_chat_session", lambda config: config)
+    build_factory_turns_on_an_older_anton(monkeypatch)
     monkeypatch.setattr("anton.core.datasources.data_vault.LocalDataVault", None)
     monkeypatch.setenv("ANTON_SCRATCHPAD_PERSIST_SESSION", "false")
     with get_open_session() as db:

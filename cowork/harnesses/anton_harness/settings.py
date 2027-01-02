@@ -3,6 +3,7 @@ import io
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import Field
 
@@ -17,8 +18,11 @@ from cowork.common.private_project import (
     shown_from_home,
 )
 from cowork.common.settings import Settings
-from cowork.common.settings.app_settings import default_publish_url, settings_files_read_checked
+from cowork.common.settings.app_settings import default_publish_url, get_app_settings, settings_files_read_checked
 from cowork.factory.permission_contracts import AntonWriteApproval
+
+if TYPE_CHECKING:
+    from anton.config.settings import AntonSettings
 
 
 logger = logging.getLogger(__name__)
@@ -497,18 +501,39 @@ def _anton_reads_write_approval() -> bool:
     return _write_approval_on(AntonSettings())
 
 
-def anton_write_approval() -> AntonWriteApproval | None:
-    """How this server's Anton turns hold a write for the person's approval, or None when anton's settings can't be
-    read, such as for a value they refuse or an anton that can't be imported."""
+def asks_before_outside_writes() -> bool:
+    """Whether the installed anton can ask before each thing a turn sends outside this computer: from a scratchpad
+    step (``write_approval_scope``) and from its browser (``BrowserConfig.ask_every_control``)."""
     try:
         from anton.config.settings import AntonSettings
+        from anton.core.browser.config import BrowserConfig
+    except ImportError:
+        return False
+    return "write_approval_scope" in AntonSettings.model_fields and "ask_every_control" in BrowserConfig.model_fields
 
-        anton_settings = AntonSettings()
-        return AntonWriteApproval(on=_write_approval_on(anton_settings),
-                                  unchecked=getattr(anton_settings, "write_approval_unchecked", None))
-    except (ImportError, OSError, ValueError):
-        # A ValidationError, from anton's settings or from the model, is a ValueError.
+
+def ask_before_outside_writes(anton_settings: "AntonSettings") -> None:
+    """Hold what a Factory agent's scratchpad steps send outside this computer for the person's card, whatever
+    ANTON_WRITE_APPROVAL and its companions say. ``anton_settings`` is one turn's own, so no other turn changes.
+    Raises ValueError on an anton without the scope, whose steps would otherwise run with no card."""
+    anton_settings.write_approval_scope = "outside"
+    anton_settings.write_approval = True
+
+
+#: Whether anton's write check is known to find each write outside Cowork. It reads code before it runs, and it has
+#: missed some on code nobody had shown it, so Auto leaves each Anton start to the person. True lets Auto start one.
+WRITE_CHECK_FINDS_EVERY_WRITE = False
+
+
+def anton_write_approval() -> AntonWriteApproval | None:
+    """How a Factory Anton agent's turns hold a write outside Cowork for the person's card
+    (``ask_before_outside_writes``). None for an anton that can't hold them, which no go starts
+    (``anton_launch.installed_anton_version``). Off where questions are off: no card can be asked there, and each
+    such write is refused."""
+    if not asks_before_outside_writes():
         return None
+    return AntonWriteApproval(on=get_app_settings().ask_user_enabled,
+                              unchecked="all" if WRITE_CHECK_FINDS_EVERY_WRITE else None)
 
 
 def check_write_approval_startup(

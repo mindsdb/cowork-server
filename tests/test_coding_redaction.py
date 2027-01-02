@@ -197,6 +197,10 @@ def test_a_label_with_no_value_never_takes_the_next_lines_text(text: str) -> Non
     {"stdout": "machine h\n  login u\n  password sk-1\nmachine h2 login u2 password sk-2"},
     {"stdout": "docker login -u ci -p sk-1 registry.example.test\nLogin Succeeded"},
     {"stdout": "<password>sk-1</password>\n<id>x</id>"},
+    # Variables' names, each kept before an escaped line break.
+    {"stdout": 'token = os.environ["X"]\nAuthorization: Bearer $TOKEN\napi_key=settings.api_key\nnext'},
+    {"stdout": 'curl -H "Authorization: Bearer $TOKEN" x\n{"Authorization": "Bearer " + token}\n'},
+    {"stdout": 'curl -H \'Authorization: Bearer \'"$TOKEN" x\nClient(\n    access_token=token\n)\napi_key = token\n\nbody = 1'},
     # Numbers a longer label keeps, each before an escaped line break.
     {"stdout": "TOKEN_TTL=3600\nPASSWORD_MIN_LENGTH=12\n"},
 ])
@@ -386,6 +390,276 @@ def test_text_near_the_credential_shapes_with_no_secret_comes_back_unchanged(tex
     assert redact_text(text) == text
 
 
+#: A key as long as a real one, for a place where a name belongs.
+_LONG_KEY = "ghp_" + "a1" * 18
+
+
+@pytest.mark.parametrize("text", [
+    # A lookup by name.
+    'token = os.environ["X"]',
+    "token = os.environ['X']\n",
+    'token = os.environ.get("X")',
+    'token = os.getenv("X")  # from the shell',
+    'api_key = os.getenv("API_KEY", "")',
+    'api_key = os.environ.get("API_KEY", DEFAULT_KEY)',
+    'api_key = os.environ.get("API_KEY") or os.environ.get("OTHER_KEY") or ""',
+    'token = process.env.SLACK_BOT;',
+    'token: process.env["SLACK_BOT"],',
+    'password = config["db_password"]',
+    'token = os.environ["X"].strip()',
+    'token = os.environ.get("X", "").strip()',
+    'token = os.environ["X"] if mode == "dev" else None',
+    "token = process.env.X || ``;",
+    # A setting read off its object.
+    "api_key=settings.api_key",
+    "Client(token=self._token)",
+    "password=args.db.password,",
+    "api_key=settings.api_key.get_secret_value()",
+    # A variable with the label's own name.
+    "client = WebClient(token=token)",
+    'WebClient(token=token).chat_postMessage(channel="#eng", text="Out")',
+    "Client(api_key=api_key)",
+    "Client(aws_secret_access_key=aws_secret_access_key, client_secret=client_secret)",
+    "Client(bot_token=token)",
+    "new Client({ apiKey: apiKey })",
+    "token = token.strip()\n",
+    "self.token = token\n        self.name = name",
+    "self.token = token\n        connect(self)",
+    "self.token = token\n\n    def connect(self):",
+    # A variable named ``token`` that ends its line, with a line of code or a key after it.
+    "client = WebClient(\n    token=token\n)",
+    "new Client({\n  token: token\n});",
+    "Client(\n    access_token=token\n)\nnext",
+    'WebClient(\n    token=token\n).chat_postMessage(channel="#eng", text="Out")',
+    "access_token = token\nbody = make(rows)",
+    "api_key = token\nbody=make(rows)",
+    "api_key = token\nrows, total = load()",
+    "api_key = token\ncount += 1",
+    'api_key = token\nmode="dev"',
+    'api_key = token\nrequests.post(url, json=body)',
+    'api_key = token\nheaders["X-Mode"] = mode',
+    "api_key = token\n# Send the note.",
+    "apiKey = token\n// Send the note.",
+    "self.api_key = token\n\n    @property\n    def name(self):",
+    'self.api_key = token\n\n@app.get("/")',
+    "api_key: token\nregion: us",
+    "```\napi_key = token\n```\n",
+    # The client the value goes to, and its call on the same line.
+    'WebClient(token=os.environ["BOT_TOKEN"]).chat_postMessage(channel="#eng", text="Out")',
+    "Client(api_key=settings.api_key).items.create(name=title)",
+    'Client(api_key=settings.api_key).send(to="dev@example.test", text="Out")',
+    "def connect(token=settings.token):",
+    # A variable in a command or a string.
+    'curl -H "Authorization: Bearer $TOKEN" -X POST https://api.example.test/v1',
+    'curl -H "Authorization: Bearer $t" \\\n  https://api.example.test',
+    "Authorization: Bearer ${acme}",
+    'curl -H "X-Api-Key: $API_KEY" https://api.example.test',
+    # A shell word whose first string closes before the variable, which may stand in a string of its own.
+    "curl -H 'Authorization: Bearer '$acme -X POST https://api.example.test/v1",
+    """curl -H 'Authorization: Bearer '"$acme" https://api.example.test""",
+    'curl -H "Authorization: Bearer "$acme https://api.example.test',
+    "curl -H 'Authorization: Bearer '${ACME_TOKEN}'' https://api.example.test",
+    """curl -H 'Authorization: '"Bearer $acme" https://api.example.test""",
+    """curl -H 'Authorization: '"Bearer "'$ACME_TOKEN' https://api.example.test""",
+    "curl -H 'Authorization: token '$GH_TOKEN https://api.example.test",
+    """curl -H 'Authorization: Basic '"$API_TOKEN" https://api.example.test""",
+    "curl -H 'X-Api-Key: '$API_KEY https://api.example.test",
+    """curl -H 'X-Api-Key: '"$API_KEY" https://api.example.test""",
+    """{"cmd": "curl -H 'Authorization: Bearer '\\"$TOKEN\\" https://api.example.test"}""",
+    """curl -d '{"token": "'$ACME_TOKEN'", "text": "Out"}' https://api.example.test""",
+    """curl -d '{"token": "'"$ACME_TOKEN"'", "text": "Out"}' https://api.example.test""",
+    """curl -d '{"Authorization": "token '$GH_TOKEN'"}' https://api.example.test""",
+    'TOKEN="${ACME_TOKEN}" ./run.sh',
+    "TOKEN=$ACME_TOKEN\\\n./run.sh",
+    "Set `TOKEN=$ACME_TOKEN` or `API_KEY=$ACME_KEY`.",
+    "Authorization: token $GH_PAT",
+    'Authorization: "Bearer {token}"',
+    'f"Authorization: Bearer {self.token}"',
+    "f'password={db_password}'",
+    """f"api_key={os.environ['KEY']}" """,
+    "Authorization: Bearer {{ access_token }}",
+    'curl -H "Authorization: Bearer %ACME%" https://api.example.test',
+    "password=%DB_PASSWORD%",
+    'Authorization = "Bearer $env:TOKEN"',
+    "Authorization: `Bearer ${token}`",
+    "token: ${{ secrets.TOKEN }}",
+    "token: ${{ steps.app-token.outputs.token }}",
+    'headers = ["Authorization: Bearer " + token]',
+    'url = "https://api.example.test/v1?token=" + token',
+    # In JSON text.
+    '{"Authorization": "Bearer {token}"}',
+    '{"Authorization": "Bearer " + token, "Accept": "*/*"}',
+    '{"api_key": "${API_KEY}"}',
+    '{"code": "token = os.environ[\\"X\\"]\\nprint(1)"}',
+    '{"code": "Client(token=token).post(text=\\"Out\\")\\nadministrationsettings = 1"}',
+    # In a URL, a curl or login option, a .netrc entry and an XML element.
+    "postgres://app:$DB_PASSWORD@db/x",
+    'f"postgres://{user}:{password}@{host}/x"',
+    'curl -u "$MAIL:$JIRA_TOKEN" https://jira.example.test',
+    'curl -u "$STRIPE_KEY:" https://api.example.test',
+    'curl -u "$MAIL":"$JIRA_TOKEN" https://jira.example.test',
+    'curl -u dev@example.test:"$JIRA_TOKEN" https://jira.example.test',
+    "docker login -u ci -p $DOCKER_TOKEN registry.example.test",
+    "machine api.example.test login ci password $API_TOKEN",
+    "<password>${env.DB_PASSWORD}</password>",
+])
+def test_a_variables_name_in_a_secrets_place_is_kept(text: str) -> None:
+    assert redact_text(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    *(f"password=settings.db_{word}" for word in (
+        "key", "token", "secret", "password", "passwd", "pass", "pwd", "pat", "credential", "credentials", "cookie",
+        "auth",
+    )),
+    *(f"api_key={holder}.api_key" for holder in (
+        "self", "this", "cls", "settings", "config", "cfg", "conf", "args", "opts", "options", "env", "secrets",
+        "creds", "credentials",
+    )),
+    *(f"token: ${{{{ {context}.app-login }}}}" for context in (
+        "secrets", "vars", "env", "inputs", "github", "steps", "needs", "matrix",
+    )),
+    *(f'Client(token=token).post({name}="acme")' for name in (
+        "channel", "repo", "owner", "project", "team", "database", "table", "method", "to", "subject", "text", "title",
+    )),
+    *(f"Client(token=token).post({name}=value)" for name in ("channel", "text", "name", "json")),
+    *(f'{{"Authorization": "{scheme} $API_TOKEN"}}' for scheme in ("Bearer", "Basic", "token")),
+    *(f'{{"Authorization": "{scheme} " + token}}' for scheme in ("Bearer", "Basic", "token")),
+    *(f"api_key = token\n{word} x" for word in (
+        "return", "yield", "raise", "await", "async", "def", "class", "if", "elif", "for", "while", "with", "except",
+        "import", "from", "del", "assert", "break", "continue", "const", "let", "var", "function", "throw",
+    )),
+    *(f"api_key = token\n\n@cached\n{word} x" for word in ("async", "def", "class")),
+])
+def test_every_word_that_marks_a_variable_or_an_ordinary_argument_is_read(text: str) -> None:
+    assert redact_text(text) == text
+
+
+@pytest.mark.parametrize(("text", "redacted"), [
+    # A string beside the variable: a lookup's default, or one joined to it.
+    ('token = os.environ.get("X", "sk-live-abc")', "token = [redacted]"),
+    ('token = os.getenv("X", default="sk-live-abc")\nnext', "token = [redacted]\nnext"),
+    ('token = os.environ["X"] or "sk-live-abc"', "token = [redacted]"),
+    ("token = process.env.X || 'sk-live-abc';", "token = [redacted];"),
+    ("token: options.token ?? 'sk-live-abc',", "token: [redacted],"),
+    ('token = os.environ["X"] + "sk-live-abc"', "token = [redacted]"),
+    ('token=os.environ["X"]+"sk-live-a"+"sk-live-b"', "token=[redacted]"),
+    ('token = os.environ["X"] if local else "sk-live-abc"', "token = [redacted]"),
+    ('token = os.environ["X"] if mode == "dev" else "sk-live-abc"', "token = [redacted]"),
+    ("token = process.env.X ? process.env.X : 'sk-live-abc';", "token = [redacted];"),
+    ("token = process.env.X || `sk-live-abc`;", "token = [redacted];"),
+    ('token = os.environ.get("X") or ("sk-live-abc")', "token = [redacted]"),
+    ('token = os.environ["X"] or (os.environ["Y"]) or "sk-live-abc"', "token = [redacted]"),
+    ('token = os.environ["X"].strip() or "sk-live-abc"', "token = [redacted]"),
+    ('api_key = settings.api_key or os.getenv("X") or "sk-live abc"', "api_key = [redacted]"),
+    ('{"code": "token = os.getenv(\\"X\\", \\"sk-live-abc\\")"}', '{"code": "token = [redacted]"}'),
+    ('token = os.getenv("A") or os.getenv("B", "sk-live-abc")', "token = [redacted]"),
+    ('token = os.getenv("A", os.getenv("B", "sk-live-abc"))', "token = [redacted]"),
+    ("TOKEN=${ACME_TOKEN:-sk-live-abc}", "TOKEN=[redacted]"),
+    # Text that touches the variable.
+    ("token=$TOKEN-sk-live-abc", "token=[redacted]"),
+    ("token=$TOKEN|sk-live-abc", "token=[redacted]"),
+    ("Authorization: Bearer $TOKEN/sk-live-abc", "Authorization: Bearer [redacted]"),
+    ('token="$TOKEN"sk-live-abc', "token=[redacted]"),
+    # An argument of the next call with no name, a name that isn't plainly ordinary, or a key's length.
+    ('Client(token=os.environ["X"]).unlock(phrase="hunter2")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).login("hunter2")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).login(pw="hunter2")', "Client(token=[redacted])"),
+    (f'Client(token=os.environ["X"]).post(channel="{_LONG_KEY}")', "Client(token=[redacted])"),
+    (f'Client(token=os.environ["X"]).post(text="{"a" * 16}")', "Client(token=[redacted])"),
+    # A string that may hold a secret under an ordinary name.
+    ('Client(token=os.environ["X"]).get(url="https://h/?k=sk-live-abc")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).get(id="sk-live-abc12")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).open(name="hunter2")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).unlock(to="hunter2")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).post(channel="?k=sk-live-abc")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).post(text="?sk-live-abc")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).post(text="k=sk-live-abc")', "Client(token=[redacted])"),
+    ('Client(token=os.environ["X"]).post(text="//sk-live-abc@h")', "Client(token=[redacted])"),
+    ('Client(token=token).post(text="password:hunter")', "Client(token=[redacted])"),
+    ('token = os.environ.get("X").hunter2', "token = [redacted]"),
+    # A labeled secret later on the line.
+    ('Client(token=os.environ["X"], password="hunter2")', 'Client(token=os.environ["X"], password=[redacted]'),
+    ('Client(token=os.environ["X"]).post(text="password=hunter2")', "Client(token=[redacted])"),
+    ('secret: "Bearer $API_KEY = sk-live-abc"', 'secret: [redacted] $API_KEY = [redacted]"'),
+    ('secret: "Bearer $API_KEY\n: sk-live-abc"', 'secret: [redacted] $API_KEY\n: [redacted]"'),
+    # A key where a name belongs.
+    ('token = os.environ["AKIAIOSFODNN7EXAMPLE"]', "token = [redacted]"),
+    (f'token = os.getenv("{_LONG_KEY}")', "token = [redacted]"),
+    (f"Authorization: Bearer {{{_LONG_KEY}}}", "Authorization: Bearer [redacted]"),
+    (f"token: ${{{{ secrets.{_LONG_KEY} }}}}", f"token: [redacted] secrets.{_LONG_KEY} }}}}"),
+    # A value that could be a name or a secret.
+    ("password=$ecret", "password=[redacted]"),
+    ("password=$uper_secret", "password=[redacted]"),
+    ("password=$UNSHINE", "password=[redacted]"),
+    ("password={hunter2}", "password=[redacted]"),
+    ("password=summer.password", "password=[redacted]"),
+    ("password=settings.hunter2", "password=[redacted]"),
+    ('password = os.environ["hunter2"]', "password = [redacted]"),
+    ("token=slack_token", "token=[redacted]"),
+    ("Client(token=slack_token.strip())", "Client(token=[redacted]))"),
+    ('WebClient(token=slack_token).chat_postMessage(channel="#eng", text="Out")', 'WebClient(token=[redacted], text="Out")'),
+    # A label's own name that is also a weak password, in another case, or with text after it.
+    ("password=password", "password=[redacted]"),
+    ("db_password=db_password", "db_password=[redacted]"),
+    ("jwt_secret=secret", "jwt_secret=[redacted]"),
+    ("API_TOKEN=token", "API_TOKEN=[redacted]"),
+    ("token=token-sk-live-abc", "token=[redacted]"),
+    ("token=token2", "token=[redacted]"),
+    ("token: token ghp_abc", "token: token [redacted]"),
+    ("token = token\nsk-live-abc", "token = token\n[redacted]"),
+    # The line after a variable named ``token`` that could be a scheme's token.
+    ("access_token = token\nsk-live-abc", "access_token = token\n[redacted]"),
+    ("Authorization: token\nsk-live-abc, next", "Authorization: token\n[redacted], next"),
+    ("Authorization: token\nreturn/abc", "Authorization: token\n[redacted]"),
+    ("Authorization: token\nhunter2,sk-live-abc", "Authorization: token\n[redacted],sk-live-abc"),
+    ("Authorization: token\nc2VjcmV0==", "Authorization: token\n[redacted]"),
+    ("token: token\nc2VjcmV0= next", "token: token\n[redacted] next"),
+    ("'Authorization: token\nc2VjcmV0='", "'Authorization: token\n[redacted]'"),
+    ("Client(\n  token=token\n)hunter2", "Client(\n  token=token\n[redacted]"),
+    ('Client(\n  token=token\n).login("hunter2")', "Client(\n  token=token\n[redacted]"),
+    ("token: token\n@hunter2 next", "token: token\n[redacted] next"),
+    ("token: token\n#hunter2", "token: token\n[redacted]"),
+    ("token: token\n```hunter2", "token: token\n[redacted]"),
+    (f"token: token\n{_LONG_KEY}: next", "token: token\n[redacted] next"),
+    ("api_key = token", "api_key = [redacted]"),
+    ("Authorization: Basic $ecret", "Authorization: Basic [redacted]"),
+    # A shell word that joins a literal, before or after a variable.
+    ("""curl -H 'Authorization: Bearer '"hunter2" x""", "curl -H 'Authorization: Bearer [redacted] x"),
+    ("curl -H 'Authorization: Bearer '$TOKEN'hunter2' x", "curl -H 'Authorization: Bearer [redacted] x"),
+    ("""curl -H 'Authorization: Bearer '"$TOKEN"hunter2 x""", "curl -H 'Authorization: Bearer [redacted] x"),
+    ("curl -H 'Authorization: Bearer '$'hunter2' x", "curl -H 'Authorization: Bearer [redacted] x"),
+    ("""curl -H 'Authorization: token '"hunter2" x""", "curl -H 'Authorization: token [redacted] x"),
+    ("curl -H 'Authorization: Basic '$ecret x", "curl -H 'Authorization: Basic [redacted] x"),
+    ("""curl -H 'X-Api-Key: '"hunter2" x""", "curl -H 'X-Api-Key: [redacted] x"),
+    ("""curl -H 'X-Api-Key: '"$API_KEY"'hunter2' x""", "curl -H 'X-Api-Key: [redacted] x"),
+    ("password=''$ecret", "password=[redacted]"),
+    ('auth = "Authorization: Basic " + b64encode(b"me:hunter2")', 'auth = "Authorization: Basic [redacted] + b64encode(b"me:hunter2")'),
+    ('password="+hunter2 x"', 'password=[redacted] x"'),
+    # The same places in JSON text, a URL, an option, a .netrc entry and an XML element.
+    ('{"Authorization": "Bearer sk-live-abc"}', '{"Authorization": "[redacted]"}'),
+    ('{"Authorization": "Bearer " + "sk-live-abc"}', '{"Authorization": "[redacted]" + "sk-live-abc"}'),
+    ('{"Authorization": "Bearer " + token + "sk-live-abc"}', '{"Authorization": "[redacted]" + token + "sk-live-abc"}'),
+    ('{"Authorization": "Basic " + b64encode(b"me:hunter2")}', '{"Authorization": "[redacted]" + b64encode(b"me:hunter2")}'),
+    ('{"password": "$ecret"}', '{"password": "[redacted]"}'),
+    ('{"token": "$TOKEN-sk-live-abc"}', '{"token": "[redacted]"}'),
+    ("""-d '{"token": "'$TOKEN'hunter2"}'""", """-d '{"token": "[redacted]"}'"""),
+    ("""-d '{"token": "'"$TOKEN"'hunter2"}'""", """-d '{"token": "[redacted]"$TOKEN"'hunter2"}'"""),
+    ("""-d '{"token": "hunter2'$TOKEN'"}'""", """-d '{"token": "[redacted]"}'"""),
+    ("""-d '{"token": "hunter2'"$TOKEN"'"}'""", """-d '{"token": "[redacted]"$TOKEN"'"}'"""),
+    ("postgres://app:$ecret@db/x", "postgres://app:[redacted]@db/x"),
+    ("curl -u 'me:$ecret' https://x", "curl -u 'me:[redacted]' https://x"),
+    ('curl -u "$MAIL:hunter2" https://x', 'curl -u "$MAIL:[redacted]" https://x'),
+    ('curl -u "sk-live-abc":"$ecret" https://x', 'curl -u "[redacted]":"$ecret" https://x'),
+    ('curl -u "sk-live-abc" https://x', 'curl -u "[redacted]" https://x'),
+    ("docker login -p '$ecret' x", "docker login -p '[redacted]' x"),
+    ("machine h login me password $ecret", "machine h login me password [redacted]"),
+    ("<password>$ecret</password>", "<password>[redacted]</password>"),
+])
+def test_a_secret_beside_a_variable_or_shaped_like_one_is_redacted(text: str, redacted: str) -> None:
+    assert redact_text(text) == redacted
+
+
 def _fill(unit: str, head: str = "") -> str:
     from cowork.coding.redaction import MAX_REDACTION_INPUT_CHARS
 
@@ -406,6 +680,31 @@ def _fill(unit: str, head: str = "") -> str:
 def test_runs_that_could_backtrack_are_read_in_linear_time(text: str) -> None:
     """Each takes tens of milliseconds. With no bound on the words joined to a
     label, the run of joined words took about three minutes."""
+    import time
+
+    started = time.perf_counter()
+    redact_text(text)
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize("text", [
+    _fill("a.", head="token=self."),
+    _fill("A_", head="token=$"),
+    _fill('token=a.get("A", '),
+    _fill(' or os.environ["X"]', head='token=os.environ["X"]'),
+    _fill(").a(b=c", head='token=os.environ["X"]'),
+    _fill(" ", head='token=os.environ["X"]'),
+    _fill('.a(text="b")', head='token=os.environ["X"])'),
+    _fill('.a(text="token:$TOKEN")', head='token=os.environ["X"])'),
+    _fill('.get(url="token=$TOKEN")', head='token=os.environ["X"])'),
+    _fill(" if token=settings.token if b else settings.token", head="token=settings.token"),
+    _fill("\n", head="token=token"),
+    _fill("a,", head="token=token\n"),
+    _fill("token=token\n)\n"),
+], ids=["dotted-names", "variable-name", "open-lookups", "joined-lookups", "chained-calls", "spaces-after-a-lookup",
+        "chained-calls-with-a-string", "chained-calls-with-a-label", "chained-calls-with-a-labeled-url",
+        "joined-settings-with-a-label", "lines-after-a-name", "joined-names-after-a-name", "names-that-end-their-line"])
+def test_runs_of_names_and_lookups_are_read_in_linear_time(text: str) -> None:
     import time
 
     started = time.perf_counter()

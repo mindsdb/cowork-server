@@ -350,7 +350,8 @@ class _AskSettings:
         self._folders = AgentFolders(session)
         self._claude_skips: dict[str, bool | None] = {}
         self._personal_kind_rows: dict[tuple[str, str, WorkKind], bool] = {}
-        #: Whether this snapshot read Anton's write approval yet, and what it read: None for a read that failed.
+        #: Whether this snapshot read Anton's write approval yet, and what it read: None for an Anton that can't hold
+        #: a write.
         self._write_approval_read = False
         self._write_approval: AntonWriteApproval | None = None
         #: Whether this snapshot read the person's "Suggest each agent's picks" yet, and what it read: None for a
@@ -389,7 +390,7 @@ class _AskSettings:
 
     def anton_write_approval(self) -> AntonWriteApproval | None:
         """Anton's write approval (``anton_write_approval``), read once per snapshot for the next-agent cards' mark
-        and Auto's answers, or None when it can't be read."""
+        and Auto's answers, or None for an anton that can't hold a write."""
         if not self._write_approval_read:
             self._write_approval_read = True
             self._write_approval = anton_write_approval()

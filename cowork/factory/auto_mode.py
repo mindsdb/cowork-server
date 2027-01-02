@@ -5,7 +5,7 @@
 - a next-agent ask that an agent's hand-off or the sign-off before it opened: Start, on the picks the ask
   opened on, when they start Claude · MindsHub, Codex · MindsHub or Anton and the person's own picks for that
   agent run on MindsHub too, so a suggestion never moves an Auto start onto other billing. Any Anton agent, a
-  writer or not, starts only while Anton's write approval holds every write for the person
+  writer or not, starts only where it asks before each write outside Cowork
   (``AntonWriteApproval.holds_every_write``): every Anton agent can run a cell that writes. A Codex · MindsHub
   writer starts whatever its Code Project's mode, since it builds in Ask for approval, or read only on a Read
   only Project. An agent that makes the branch waits while the work item has no repository and its Project has
@@ -146,8 +146,8 @@ class SkipsAsksRead(Protocol):
 
 
 class WriteApprovalRead(Protocol):
-    """A read of how Anton's write approval holds an Anton agent's writes for the person, as
-    ``anton_write_approval`` answers it: None when it can't be read."""
+    """A read of how an Anton agent's writes outside Cowork wait on the person, as ``anton_write_approval`` answers
+    it: None for an anton that can't hold them."""
 
     def __call__(self) -> AntonWriteApproval | None: ...
 
@@ -290,9 +290,8 @@ def _start_pick(
         if claude_skips_asks(project_id=row.project_id) is not False:
             return None
     elif proposal.harness == "anton":
-        # An Anton agent asks before each write only while Anton's write approval holds every write, those in
-        # code its check can't read included. Every Anton agent, one that writes no code included, can run a
-        # cell that changes connected data or a file.
+        # Every Anton agent, one that writes no code included, can run a cell that changes something outside
+        # Cowork, so it starts only where each such write waits on a card.
         approval = write_approval()
         if approval is None or not approval.holds_every_write:
             return None

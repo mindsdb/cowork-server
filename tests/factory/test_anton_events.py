@@ -651,6 +651,39 @@ async def test_an_approval_card_opens_as_a_question_that_takes_only_its_options(
     assert answer.data["approved"] is True and answer.data["answered_in"] == "tab"
 
 
+@pytest.mark.parametrize(("code", "shown", "answerable_in"), [
+    ('client = WebClient(token=os.environ["BOT_TOKEN"])\nclient.chat_postMessage(channel="#eng", text="Out")', None,
+     ["inbox", "tab"]),
+    ('token = os.environ["BOT_TOKEN"].strip()\nWebClient(token=token).chat_postMessage(channel="#eng", text="Out")', None,
+     ["inbox", "tab"]),
+    ('client = WebClient(\n    token=token\n)\nclient.chat_postMessage(channel="#eng", text=summary)', None, ["inbox", "tab"]),
+    ("access_token = token\nbody = make(rows)", None, ["inbox", "tab"]),
+    ('curl -H "Authorization: Bearer $TOKEN" -X POST https://api.example.test/v1/items', None, ["inbox", "tab"]),
+    ("""curl -H 'Authorization: Bearer '$TOKEN -d '{"text": "hi"}' https://api.example.test/v1/items""", None,
+     ["inbox", "tab"]),
+    ('client = WebClient(token="sk-live-abc")', "client = WebClient(token=[redacted]", ["tab"]),
+    ('token = os.environ.get("BOT_TOKEN", "sk-live-abc")', "token = [redacted]", ["tab"]),
+    ("""curl -H 'Authorization: Bearer '"sk-live-abc" https://api.example.test/v1/items""",
+     "curl -H 'Authorization: Bearer [redacted] https://api.example.test/v1/items", ["tab"]),
+], ids=["lookup", "same-name", "same-name-on-its-own-line", "name-before-code", "shell-variable",
+        "shell-variable-after-a-string", "secret", "secret-default", "secret-after-a-string"])
+async def test_the_inbox_answers_a_card_whose_code_names_a_variable_and_no_card_that_held_a_secret(
+    store, adapter, factory_work_item_project, code, shown, answerable_in,
+):
+    """The Inbox answers a card only when it shows the card's whole text."""
+    agent = launch_anton(store=store, project=factory_work_item_project)
+    turn = AntonTurnDriver(adapter=adapter, conversation_id=agent)
+    prompt = "**Send this?**\n\n```\n{}\n```"
+    card = SimpleNamespace(
+        prompt=prompt.format(code), summary="Send a message", select="one", allow_custom=False, timeout_s=300,
+        options=(AskOption(value="approve", label="Approve"), AskOption(value="deny", label="Deny")),
+    )
+    turn.feed(frames=before(frames=await turn.frames(StreamAskUser(id=f"write:{uuid4()}", request=card)),
+                            event_type="response.completed"))
+    ask, = read_factory_state(db_uri=store.db_uri).open_asks
+    assert ask.answerable_in == answerable_in
+    assert ask.questions[0].text == prompt.format(shown or code)
+
 
 @pytest.mark.parametrize(("question_id", "expiry_effect"), [
     # anton's browser tool hands the page to the person, and a timeout ends the turn.

@@ -905,9 +905,9 @@ class OpenAsk(Ask):
     agent_folder: AgentFolder | None = None
     #: Whether the project's hosted Claude settings skip asks. None if unreadable or unrelated to this ask.
     claude_mindshub_skips_asks: bool | None = Field(default=None, exclude_if=lambda value: value is None)
-    #: A next-agent ask only: how Anton's write approval holds an Anton agent's writes for the person
-    #: (``anton_harness.settings.anton_write_approval``). Auto starts any Anton agent only while it holds every
-    #: write. None if unreadable or unrelated to this ask.
+    #: A next-agent ask only: how an Anton agent's writes outside Cowork wait on the person
+    #: (``anton_harness.settings.anton_write_approval``). Auto starts any Anton agent only while each one waits.
+    #: None for an anton that can't hold them, or unrelated to this ask.
     anton_write_approval: AntonWriteApproval | None = Field(default=None, exclude_if=lambda value: value is None)
     #: A Claude Code writer's own open plan ask only: its Effort and Ultracode rows.
     plan_picks: PlanPicks | None = Field(default=None, exclude_if=lambda value: value is None)

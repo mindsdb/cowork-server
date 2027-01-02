@@ -905,8 +905,8 @@ def approved_launch(*, session: Session, request: GoCheckRequest) -> ApprovedLau
     # closes with its ask (``drop_closed_auto_go``) before the rechecks below can open its card again.
     if row.go_by == "auto" and go_item_closed(session=session, row=row):
         raise GoWorkItemClosed(row.opened_seq)
-    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and write approval are settings that
-    # can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
+    # record_go refuses Auto's go on the user's own sign-in. Anton's provider and whether it can ask before a
+    # write can change after the go, so Auto's go is read again here. One whose harness now runs on the person's own
     # sign-in or key, or whose agent would now write without asking, opens its card again
     # (``reopen_changed_permission``).
     if row.go_by == "auto" and not auto_may_start(session=session, pick=pick):
