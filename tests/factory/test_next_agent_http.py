@@ -561,7 +561,7 @@ async def test_after_end_agent_on_a_trust_step_the_page_runs_the_agent_again(api
 
 
 async def test_an_ended_card_the_window_cannot_answer_is_named_and_left_open(api, body, factory_home):
-    """The page settles an ended card only as the Inbox could answer it (``_answerable_handoff``). No path opens
+    """The page settles an ended card only as the Inbox could answer it (``answerable_handoff``). No path opens
     an ended card that only its tab answers, so the row takes that state by hand."""
     db_uri = factory_home.db_uri
     async with api as client:

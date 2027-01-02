@@ -78,6 +78,7 @@ from cowork.factory.models import (
 from cowork.factory.memory_versions import blocked_rule_undos
 from cowork.factory.permission_contracts import AgentFolder, AntonWriteApproval, EnginePermission, engine_permission
 from cowork.factory.permission_setting import claude_mindshub_skips_asks, project_permission_mode
+from cowork.factory.queued_starts import queued_start_view
 from cowork.factory.reply_waits import agents_waiting_for_reply
 from cowork.factory.rule_decisions import rule_card_undone, save_pending
 from cowork.factory.schemas import (
@@ -579,7 +580,8 @@ def _open_asks(
             permission = settings.permission(row=row, flow_agent=next_agent)
             agent_folder = settings.agent_folder(row=row, flow_agent=next_agent, part_label=None)
         # The broker takes only the head of the queue. Share the card's reads with Auto once the ask reaches it.
-        offer = None if queue_blocked or not on_this_computer else auto_offer(
+        queued = queued_start_view(session=session, row=row) if row.queued_start is not None and on_this_computer else None
+        offer = None if queue_blocked or queued is not None or not on_this_computer else auto_offer(
             session=session, row=row, claude_skips_asks=settings.claude_skips_asks,
             write_approval=settings.anton_write_approval, anton_payer=settings.anton_on_mindshub,
         )
@@ -587,7 +589,7 @@ def _open_asks(
         if kept is not None and row.ask_id in send_holds:
             kept = {**kept, "send_hold": send_holds[row.ask_id]}
         ask = OpenAsk(
-            **(row.model_dump() | {"proposal": proposal, "handoff": handoff, "kept": kept}),
+            **(row.model_dump() | {"proposal": proposal, "handoff": handoff, "kept": kept, "queued_start": queued}),
             author_id=None if audience is None else row.user_id,
             terminal_reason=terminal_reason(row=row), agent_name=name,
             coordinator_writing=(

@@ -336,6 +336,8 @@ class TurnStartedData(EventData):
 class BackgroundTasks(EventData):
     count: int = Field(ge=0)
     types: list[str] = Field(default_factory=list)
+    #: The first task's command, or its description when it names no command, for the line that says what still runs.
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SessionCrons(EventData):

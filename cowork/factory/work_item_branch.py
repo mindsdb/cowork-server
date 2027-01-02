@@ -827,7 +827,7 @@ def _start_answers(
                             and row.proposal and proposal_matches_checkouts(Proposal.model_validate(row.proposal), item))
             if resume_opened_seq is not None:
                 return False
-            branch_start(session=session, row=row, item=item, flow_agent=flow_agent, answer=approval)
+            branch_start(session=session, db_uri=db_uri, row=row, item=item, flow_agent=flow_agent, answer=approval)
             return True
         if approval is not None or resume_opened_seq is not None:
             return False
@@ -877,7 +877,7 @@ def create_branch(
             row = session.get(AskRow, ask_id)
             if row is None or approval is None:
                 raise AskChanged
-            branch_start(session=session, row=row, item=updated, flow_agent=flow_agent, answer=approval,
+            branch_start(session=session, db_uri=db_uri, row=row, item=updated, flow_agent=flow_agent, answer=approval,
                          recorded=True, complete=complete)
 
         with branch_run(work_item_id=item.id, ask_id=ask_id, repositories=repositories) as report:

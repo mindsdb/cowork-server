@@ -36,13 +36,22 @@ def agent_hold(*, session: Session, owner: str, agent: SessionProjection) -> Age
             or open_waits(session=session, session_id=agent.session_id)):
         return "needs_you"
     if (agent.state != "idle" or agent.pending_wakeups or agent.background_tasks or agent.recurring_crons
-            or agent.deleted_turn_index is not None or agent.stop_attempt is not None
-            or texts_on_their_way(session=session, agents=[agent])
-            or build_turn_due(db=session, session_id=agent.session_id)
-            or line_due(db=session, owner=owner, session_id=agent.session_id)
-            or notes_on_their_way(session=session, owner=owner, session_id=agent.session_id)):
+            or turn_due(session=session, owner=owner, agent=agent)):
         return "working"
     return line_hold(db=session, owner=owner, session_id=agent.session_id)
+
+
+def turn_due(*, session: Session, owner: str, agent: SessionProjection) -> bool:
+    """Whether Cowork still owes ``owner``'s ``agent`` between turns a turn or a Stop, read in the caller's transaction:
+    a turn a records delete hid, a Stop under way, text on its way, an approved plan's turn, an Anton line or Library
+    notes. The agent's own tasks, and the line of an answer (``sign_off_line.line_hold``), are the caller's to read."""
+    return bool(
+        agent.deleted_turn_index is not None or agent.stop_attempt is not None
+        or texts_on_their_way(session=session, agents=[agent])
+        or build_turn_due(db=session, session_id=agent.session_id)
+        or line_due(db=session, owner=owner, session_id=agent.session_id)
+        or notes_on_their_way(session=session, owner=owner, session_id=agent.session_id)
+    )
 
 
 def picks_restart_due(*, session: Session, owner: str, agent: SessionProjection) -> bool:

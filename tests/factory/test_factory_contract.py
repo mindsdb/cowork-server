@@ -744,6 +744,56 @@ def test_the_anton_ask_wire_values():
     assert (contract.ASK_MORE_TIME_PATH, "POST") in served
 
 
+def test_the_queued_start_routes_and_bodies():
+    """cowork queues a Start, cancels and holds it, and lists the ones it can start, at the mirrored paths with these
+    fields (its src/shared/factory-queued-start.ts)."""
+    from typing import get_args
+
+    from fastapi.routing import APIRoute
+
+    from cowork.factory import contract
+    from cowork.factory.ask_records import (
+        LaunchCheck, NextStagePick, QueuedStartClick, QueuedStartHold, QueuedStartHolder, QueuedStartView, QueuedStartWait,
+    )
+    from cowork.factory.queued_starts import QueuedStartAccepted, QueuedStarts, QueueStartRequest, ReadyQueuedStart
+    from cowork.factory.schemas import factory_api_markers
+    from cowork.server import create_app
+
+    assert "queued-start" in factory_api_markers()
+    assert contract.QUEUED_START_PATH == "/api/v1/factory/asks/{ask_id}/queued-start"
+    assert contract.QUEUED_START_HOLD_PATH == "/api/v1/factory/asks/{ask_id}/queued-start/hold"
+    assert contract.FACTORY_QUEUED_STARTS_PATH == "/api/v1/factory/queued-starts"
+    served = {
+        (route.path, method)
+        for route in create_app().routes if isinstance(route, APIRoute)
+        for method in route.methods
+    }
+    assert {
+        (contract.QUEUED_START_PATH, "PUT"), (contract.QUEUED_START_PATH, "DELETE"),
+        (contract.QUEUED_START_HOLD_PATH, "PUT"), (contract.FACTORY_QUEUED_STARTS_PATH, "GET"),
+    } <= served
+    assert get_args(QueuedStartWait) == ("turn", "ready", "background", "cut", "end_agent", "other_agent")
+    assert get_args(contract.QueueStartRefusal) == (
+        "ask_closed", "ask_reopened", "go_changed", "not_open", "sign_off_required", "linear_ticket_due",
+        "code_worktree_unavailable", "already_queued", "not_queueable",
+    )
+    assert get_args(contract.QueuedGoRefusal) == ("queue_changed", "queue_waits")
+    assert list(QueuedStartView.model_fields) == ["queued_at", "click", "waits_on", "holder", "task", "hold", "needs_you"]
+    assert {name: field.annotation for name, field in QueuedStartClick.model_fields.items()} == {
+        "pick": NextStagePick, "start_line": str | None, "warnings": list[LaunchCheck],
+    }
+    assert list(QueuedStartHolder.model_fields) == ["session_id", "flow_agent", "name"]
+    assert list(QueuedStartHold.model_fields) == ["code", "go", "reason", "checks"]
+    assert list(QueuedStartAccepted.model_fields) == [
+        "acknowledged_warnings", "skill_warning_revision", "codex_checkouts", "check_context",
+    ]
+    assert list(QueueStartRequest.model_fields) == ["answer", "holder_session_id", "accepted", "branch_name", "ui_locale"]
+    assert set(ReadyQueuedStart.model_fields) == set(QueueStartRequest.model_fields) | {
+        "ask_id", "queued_at", "project_id", "work_item_id", "work_kind", "flow_agent", "part_label", "expected_holder",
+    }
+    assert list(QueuedStarts.model_fields) == ["ready", "waiting"]
+
+
 def test_the_answer_history_route_and_body():
     """cowork's History reads the answers route at the mirrored path, and these fields of its body."""
     from fastapi.routing import APIRoute
@@ -1525,7 +1575,7 @@ def test_the_coordinator_values():
     assert PrepareRequest.model_fields["work_item_id"].is_required()
     assert list(HandoffStart.model_fields) == [
         "decision", "opened_seq", "pick", "memory_level", "start_line", "coordinator_proposal", "by_auto",
-        "by_send_back",
+        "by_send_back", "queued_at",
     ]
     assert list(CoordinatorProposalLink.model_fields) == ["ask_id", "opened_seq"]
 
@@ -1559,9 +1609,9 @@ def test_the_start_pick_and_engine_permission():
     assert AgentFolder.private().model_dump() == {"path": None, "base_ref": None}
     with pytest.raises(ValidationError):
         AgentFolder(path=None, base_ref="main")
-    assert list(OpenAsk.model_fields)[-8:] == [
+    assert list(OpenAsk.model_fields)[-9:] == [
         "permission", "agent_folder", "claude_mindshub_skips_asks", "anton_write_approval", "plan_picks", "auto",
-        "auto_start_hold", "auto_start_hold_personal_row",
+        "auto_start_hold", "auto_start_hold_personal_row", "queued_start",
     ]
     # Auto approves a plan as shown and never restarts the agent, so its answer carries no rows.
     assert list(AutoAnswer.model_fields) == ["decision", "option"]

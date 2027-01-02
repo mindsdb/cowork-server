@@ -110,6 +110,12 @@ class AutoDeclinedRefusal(BaseModel):
     error: Literal["auto_declined"]
 
 
+class QueueWaitsRefusal(BaseModel):
+    """A queued Start whose folder isn't free yet, so it still waits (``cowork.factory.queued_starts``)."""
+
+    error: Literal["queue_waits"]
+
+
 class NoRepositoryRefusal(BaseModel):
     """An agent that writes code, on a work item with no repository."""
 
@@ -201,7 +207,7 @@ async def post_branch_check(
 @router.post(
     "/work-items/{work_item_id}/branch", dependencies=_GIT_ROUTE, response_model=BranchResult,
     responses={
-        404: {"model": BranchRefusal}, 409: {"model": BranchBlockedRefusal | NoRepositoryRefusal | AskChangedRefusal | WorktreeUnavailableRefusal | AutoDeclinedRefusal},
+        404: {"model": BranchRefusal}, 409: {"model": BranchBlockedRefusal | NoRepositoryRefusal | AskChangedRefusal | WorktreeUnavailableRefusal | AutoDeclinedRefusal | QueueWaitsRefusal},
         422: {"model": BranchRefusal}, 503: {"model": GitFailedRefusal},
     },
 )
@@ -223,11 +229,13 @@ async def post_branch(
         return _refusal(422, "invalid_branch_name")
     except AskError as error:
         reason = error.body.get("reason")
-        refusal: AutoDeclinedRefusal | WorktreeUnavailableRefusal | AskChangedRefusal
+        refusal: AutoDeclinedRefusal | WorktreeUnavailableRefusal | QueueWaitsRefusal | AskChangedRefusal
         if reason == AUTO_DECLINED:
             refusal = AutoDeclinedRefusal(error="auto_declined")
         elif reason == "code_worktree_unavailable":
             refusal = WorktreeUnavailableRefusal(error="code_worktree_unavailable")
+        elif reason == "queue_waits":
+            refusal = QueueWaitsRefusal(error="queue_waits")
         else:
             refusal = AskChangedRefusal(error="ask_changed")
         return JSONResponse(status_code=error.status_code, content=refusal.model_dump())

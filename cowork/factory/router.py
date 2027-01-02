@@ -105,6 +105,7 @@ from cowork.factory.findings_sync_routes import router as findings_sync_router
 from cowork.factory.lifecycle_routes import router as lifecycle_router
 from cowork.factory.next_agent_routes import router as next_agent_router
 from cowork.factory.prompt_origins import router as prompt_router
+from cowork.factory.queued_start_routes import router as queued_start_router
 from cowork.factory.records_delete_routes import router as records_delete_router
 from cowork.factory.redirects import router as redirect_router
 from cowork.factory.repository_import_routes import router as repository_import_router
@@ -145,6 +146,7 @@ from cowork.services.projects import ProjectNotFoundError
 
 router = APIRouter(dependencies=[Depends(require(FactoryCaller))])
 router.include_router(ask_router)
+router.include_router(queued_start_router)
 router.include_router(start_router)
 router.include_router(lifecycle_router)
 router.include_router(findings_sync_router)

@@ -284,6 +284,7 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     at = at or datetime.now(UTC)
     row.state = state
     row.closed_at = at
+    row.queued_start = None
     if row.kind == "sign_off" or (row.kind == "next_agent" and (state != "answered" or row.decision != "start")):
         # A sign-off's picks menu previews the ports of the agent its Sign off opens (``branch_worktrees._opening``).
         # They go with the sign-off, so the next agent's ask takes the same free numbers when it opens.

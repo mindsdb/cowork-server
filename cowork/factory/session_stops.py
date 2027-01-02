@@ -51,6 +51,10 @@ class StopAttempt(BaseModel):
     continued: bool = False
     # Keep journal offsets rather than copying potentially sensitive adapter payloads.
     held_end_seq: int | None = None
+    #: Whether the end at ``held_end_seq`` is Claude Code's own report that the key ended the turn
+    #: (``TurnEndedData.user_stop``). Its agent list reads the session busy for as long as a background task of it runs,
+    #: so no reading of the list confirms the stop then (``confirmation``).
+    held_interrupt: bool = False
     confirmation_seq: int | None = None
     #: The wrap-up turn called ``resume_card_write`` (a ``resume_card.written`` event).
     wrote_note: bool = False
@@ -336,10 +340,13 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
     if attempt.id not in current.past_stops and stop_in_doubt(row=current):
         # ``apply_stop`` settles it: the end of the user's own turn takes the stop back.
         return None
-    watched_idle = event.kind == "stop.updated" and event.data.get("outcome") == "idle_observed"
+    outcome = event.data.get("outcome") if event.kind == "stop.updated" else None
+    watched_idle = outcome == "idle_observed"
     if watched_idle and attempt.phase in {"force_claimed", "force_authorized"}:
         return None
-    turn = attempt.turn_index if watched_idle else event.data.get("turn_index")
+    # Two busy readings after Claude Code itself reported the interrupted turn: a background task runs on.
+    busy_after_interrupt = outcome == "force_offered" and attempt.held_interrupt
+    turn = attempt.turn_index if watched_idle or busy_after_interrupt else event.data.get("turn_index")
     same_turn = turn is not None and (attempt.turn_index is None or attempt.turn_index == turn)
     queued = _queued_prompt(current, attempt, event)
     completed_tool = (attempt.allowed_tool or (attempt.deferred and attempt.phase in {"ready", "claimed", "pending_tool"}))
@@ -347,7 +354,8 @@ def confirmation(*, current: SessionProjection, reduced: SessionProjection, even
                 and event.source in {"hook", "engine", "anton_stream", "agent_view"}
                 and reduced.state in {"idle", "waiting_outside"})
     if not tool_end and not (attempt.phase in _DELIVERED and attempt.phase != "force_authorized"
-                              and (queued or ((same_turn or watched_idle) and _terminal_signal(current, event)))):
+                              and (queued or busy_after_interrupt
+                                   or ((same_turn or watched_idle) and _terminal_signal(current, event)))):
         return None
     historical = attempt.id in reduced.past_stops
     preserve = (queued and reduced.state != "working") or (
@@ -455,9 +463,10 @@ def apply_stop(*, current: SessionProjection, reduced: SessionProjection, event:
                 if current.line_code in _GAP_LINES.values():
                     return forget_stop(reduced, attempt)
                 if event.at >= (attempt.sent_at or attempt.phase_at or attempt.requested_at):
-                    return current.model_copy(update={"stop_attempt": attempt.model_copy(
-                        update={"held_end_seq": attempt.held_end_seq or event.seq},
-                    )})
+                    return current.model_copy(update={"stop_attempt": attempt.model_copy(update={
+                        "held_end_seq": attempt.held_end_seq or event.seq,
+                        "held_interrupt": attempt.held_interrupt or event.data.get("user_stop") is True,
+                    })})
             if not _terminal_signal(current, event) and not attempt.allowed_tool and reduced.state in {"idle", "stopped"}:
                 return forget_stop(reduced, attempt)
         if attempt.phase == "authorized" and reduced.state in {"needs_you", "limit_reached"} and reduced.state != current.state:

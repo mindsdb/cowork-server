@@ -42,7 +42,8 @@ from cowork.factory.contract import (
     FACTORY_ASSERTION_REQUIRED, FACTORY_COORDINATOR_LIFECYCLE_PATH, FACTORY_COORDINATOR_PATH, FACTORY_MODEL_MENU_PATH,
     FACTORY_PROJECT_CLAUDE_TRUST_PATH, FACTORY_PROJECT_EXTRA_FOLDERS_PATH, FACTORY_PROJECT_MESSAGE_SESSIONS_PATH,
     FACTORY_SIGNED_IN_HEADER, FACTORY_SIGNED_IN_ROUTES, FACTORY_SUB_SESSIONS_PATH,
-    FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_WORK_ITEMS_PATH, SIGNED_IN_ACCOUNT_REQUIRED, FactorySignedInRoute,
+    FACTORY_TRAY_ANTON_RESPONSE_PATH, FACTORY_WORK_ITEMS_PATH, QUEUED_START_HOLD_PATH, QUEUED_START_PATH,
+    SIGNED_IN_ACCOUNT_REQUIRED, FactorySignedInRoute,
 )
 from cowork.factory.repository_import_contract import REPOSITORY_IMPORT_ADD_PATH, REPOSITORY_IMPORT_PREVIEW_PATH
 from cowork.factory.environment import FACTORY_OWNER_USER_ID_VAR, require_factory_owner, require_signed_in_owner
@@ -361,6 +362,11 @@ INPUTS: dict[Call, Inputs] = {
     # A hand-off decision is an answer that takes the owner.
     Call("/api/v1/factory/asks/{ask_id}/answer", "POST"): Inputs(json={"decision": "start"}),
     Call("/api/v1/factory/asks/{ask_id}/memory-change/diff", "GET"): Inputs(params={"external_version_id": "v1"}),
+    Call(QUEUED_START_PATH, "DELETE"): Inputs(params={"queued_at": "2027-01-01T12:00:00Z"}),
+    Call(QUEUED_START_PATH, "PUT"): Inputs(json={
+        "answer": {"decision": "start", "opened_seq": 1, "pick": _PICK}, "holder_session_id": "build-1", "accepted": {},
+    }),
+    Call(QUEUED_START_HOLD_PATH, "PUT"): Inputs(json={"queued_at": "2027-01-01T12:00:00Z", "hold": {"code": "checks"}}),
     Call(FACTORY_COORDINATOR_PATH, "POST"): Inputs(json={
         "request_id": str(uuid4()), "project_id": str(uuid4()), "pick": _PICK, "memory_level": None,
     }),

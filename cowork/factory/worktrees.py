@@ -1102,7 +1102,7 @@ def _sub_session_opening(
 def prepare_worktrees(
     *, db_uri: str, owner_user_id: str, session_id: str, work_item_id: str | None, flow_agent: FlowAgent,
     environment: dict[str, str], retry_setup: bool = False, ask_id: str | None = None, opened_seq: int | None = None,
-    part_label: str | None = None, expected_holder_session_id: str | None = None,
+    part_label: str | None = None, expected_holder_session_id: str | None = None, take_background: bool = False,
 ) -> PreparedFolders:
     """Make the session's working folders, or answer the ones it already has.
 
@@ -1118,7 +1118,8 @@ def prepare_worktrees(
             raise WorktreeRefused("checkout_failed", "A writing agent needs its approved Start")
         return prepare(db_uri=db_uri, owner=owner_user_id, session_id=session_id, work_item_id=work_item_id,
                        flow_agent=flow_agent, part_label=part_label, ask_id=ask_id, opened_seq=opened_seq,
-                       expected=expected_holder_session_id, environment=environment, retry_setup=retry_setup)
+                       expected=expected_holder_session_id, environment=environment, retry_setup=retry_setup,
+                       take_background=take_background)
     if work_item_id is None:
         return _prepare_coordinator(
             db_uri=db_uri, owner_user_id=owner_user_id, session_id=session_id, environment=environment,

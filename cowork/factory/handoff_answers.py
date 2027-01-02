@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Annotated, Literal, NamedTuple, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, TypeAdapter, ValidationError, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlmodel import Session, col, select
 
@@ -125,6 +125,8 @@ class HandoffStart(BaseModel):
     #: The window sends the start the person's Send back asked for, with no click on the ask's own card: the pick is
     #: the one the ask opened on, with its own start line (``Handoff.sent_back``).
     by_send_back: StrictBool = Field(default=False, exclude_if=lambda value: not value)
+    #: Desktop main sends the click that ``queued_starts.QueuedStart`` keeps, now that its folder is free.
+    queued_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @field_validator("start_line")
     @classmethod
@@ -139,6 +141,8 @@ class HandoffStart(BaseModel):
     def _launchable_start_line(self) -> "HandoffStart":
         if self.by_auto and self.by_send_back:
             raise ValueError("A start comes from Auto or from a Send back, not both")
+        if self.queued_at is not None and (self.by_auto or self.by_send_back):
+            raise ValueError("Only the person's own start queues")
         if self.start_line is not None and self.pick.harness == "claude_code":
             if claude_command_line(start_line=self.start_line):
                 raise ValueError("The start line is a Claude command")
@@ -171,7 +175,7 @@ def _redo_predecessor(*, session: Session, item: WorkItem, role: FlowAgent) -> s
     return record
 
 
-def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem) -> None:
+def check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem) -> None:
     if row.state != "open" or row.sent_at is not None:
         raise AskError(status_code=409, body={"reason": "ask_closed"})
     # Only Start work runs on a work item with no kind: it picks the kind, and runs again or goes back with none.
@@ -182,7 +186,7 @@ def _check_subject(*, session: Session, row: AskRow, handoff: Handoff, item: Wor
         raise AskError(status_code=409, body={"reason": "go_changed"})
 
 
-def _start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: HandoffStart, branch_recorded: bool = False) -> Proposal:
+def start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: HandoffStart, branch_recorded: bool = False) -> Proposal:
     if answer.opened_seq != row.opened_seq:
         raise AskError(status_code=409, body={"reason": "ask_reopened"})
     proposal = Proposal.model_validate(row.proposal)
@@ -205,7 +209,7 @@ def _start_proposal(*, session: Session, row: AskRow, item: WorkItem, answer: Ha
     return proposal
 
 
-def _routed_proposal(*, session: Session, row: AskRow, item: WorkItem, proposal: Proposal, answer: HandoffStart) -> AskRow | None:
+def routed_proposal(*, session: Session, row: AskRow, item: WorkItem, proposal: Proposal, answer: HandoffStart) -> AskRow | None:
     """The coordinator proposal whose card's Start answers this hand-off, or None for the hand-off's own card. The
     proposal must offer this hand-off's agent on its work item, with the start line its card shows, on Claude Code."""
     link = answer.coordinator_proposal
@@ -230,20 +234,23 @@ def _routed_proposal(*, session: Session, row: AskRow, item: WorkItem, proposal:
 
 
 def branch_start(
-    *, session: Session, row: AskRow, item: WorkItem, flow_agent: FlowAgent, answer: HandoffStart,
+    *, session: Session, db_uri: str, row: AskRow, item: WorkItem, flow_agent: FlowAgent, answer: HandoffStart,
     recorded: bool = False, complete: bool = False,
 ) -> None:
     """Validate before Git and again when recording the branch and the exact click."""
+    from cowork.factory.queued_starts import require_queue
+
     handoff = Handoff.model_validate(row.handoff)
     if (handoff.kind != "next" or row.kind != "next_agent" or row.work_item_id != item.id
             or row.user_id != item.owner_user_id or row.project_id != item.project_id or row.secret
             or "inbox" not in row.answerable_in or row.source not in ("window", "sidecar") or row.proposal is None):
         raise AskError(status_code=409, body={"reason": "go_changed"})
-    _check_subject(session=session, row=row, handoff=handoff, item=item)
-    proposal = _start_proposal(session=session, row=row, item=item, answer=answer, branch_recorded=recorded)
+    check_subject(session=session, row=row, handoff=handoff, item=item)
+    proposal = start_proposal(session=session, row=row, item=item, answer=answer, branch_recorded=recorded)
     if proposal.flow_agent != flow_agent or proposal.work_item_id != item.id:
         raise AskError(status_code=409, body={"reason": "go_changed"})
-    routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
+    require_queue(session=session, db_uri=db_uri, row=row, item=item, answer=answer)
+    routed = routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
     # Before Git makes the branch, so a start Auto declines makes none. The record checks it again.
     if not recorded:
         _require_auto_start(session=session, row=row, proposal=proposal, answer=answer, routed=routed)
@@ -432,12 +439,16 @@ def _repeats_stop_here(*, row: AskRow, body: object) -> bool:
             and repeat.memory_level is None and not repeat.by_auto)
 
 
-def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object) -> _Decided:
+def _decide(
+    *, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, body: object, db_uri: str | None = None,
+) -> _Decided:
+    """Settle the hand-off ask with the window's ``body``. ``db_uri`` names the store to a Start, whose queue reads
+    an engine's running operation with it."""
     if _repeats_stop_here(row=row, body=body):
         # The answer is on record, so the repeat changes nothing and answers as the first did, and the window goes on
         # to the close. Any other answer to the settled sign-off is refused below as ``ask_closed``.
         return _Decided(settled=ask_from_row(row=row), opened=None)
-    _check_subject(session=session, row=row, handoff=handoff, item=item)
+    check_subject(session=session, row=row, handoff=handoff, item=item)
 
     if handoff.kind == "plan":
         # A split Build plan, or either Codex harness's unsplit writer plan.
@@ -478,10 +489,13 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
 
     if handoff.kind == "next" and isinstance(body, dict) and body.get("decision") == "start":
         answer = HandoffStart.model_validate(body)
-        proposal = _start_proposal(session=session, row=row, item=item, answer=answer)
+        proposal = start_proposal(session=session, row=row, item=item, answer=answer)
         if makes_branch(flow_agent=proposal.flow_agent, work_kind=item.work_kind):
             raise AskError(status_code=409, body={"reason": "branch_required"})
-        routed = _routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
+        from cowork.factory.queued_starts import require_queue
+
+        require_queue(session=session, db_uri=db_uri, row=row, item=item, answer=answer)
+        routed = routed_proposal(session=session, row=row, item=item, proposal=proposal, answer=answer)
         started = _record_start(session=session, row=row, item=item, proposal=proposal, answer=answer, routed=routed)
         return _Decided(settled=started, opened=None)
 
@@ -612,7 +626,7 @@ def _decide(*, session: Session, row: AskRow, handoff: Handoff, item: WorkItem, 
     return _Decided(settled=ask_from_row(row=row), opened=opened, note_page_id=note_page_id)
 
 
-def _answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
+def answerable_handoff(*, row: AskRow, handoff: Handoff) -> bool:
     """Whether the window may answer the hand-off ask ``row`` with ``handoff`` for its user: an ask of the kind its
     hand-off opens, on a work item, not secret, answerable in the Inbox, and opened by the sidecar or the window."""
     expected_kind = {"sign_off": "sign_off", "plan": "plan_review"}.get(handoff.kind, "next_agent")
@@ -661,13 +675,13 @@ def answer_gate(*, db_uri: str, owner: str, ask_id: str, body: object) -> Ask:
                 )
             else:
                 handoff = Handoff.model_validate(row.handoff)
-                if not _answerable_handoff(row=row, handoff=handoff):
+                if not answerable_handoff(row=row, handoff=handoff):
                     raise _invalid_answer()
                 item = get_work_item_in_transaction(session=session, owner_user_id=owner, work_item_id=row.work_item_id)
                 if row.project_id != item.project_id:
                     raise WorkItemNotFound(item.id)
                 try:
-                    decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body)
+                    decided = _decide(session=session, row=row, handoff=handoff, item=item, body=body, db_uri=db_uri)
                 except LibraryError as error:
                     # Description refusals are translated by _add_signed_draft. The signed
                     # plan and the hand-off log share a different file. Roll back both writes.
@@ -779,7 +793,7 @@ def _settle_ended_card(
     as a click on the card does, and answer the next ask that opened. A card the window can't answer, or whose own
     answer refuses it now, as while an answer from its tab is on its way, still holds the hand-off, so the page
     opens it instead (``ask_open``)."""
-    if not _answerable_handoff(row=held, handoff=handoff):
+    if not answerable_handoff(row=held, handoff=handoff):
         raise NextAgentRefused("ask_open", ask_id=held.ask_id)
     try:
         decided = _decide(session=session, row=held, handoff=handoff, item=item,
