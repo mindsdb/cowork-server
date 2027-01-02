@@ -1,18 +1,23 @@
 """A next agent's Start that waits on its open ask until the agent that holds its folder is between turns."""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlmodel import select
 
 from cowork.coding.project_models import RepositoryResource
-from cowork.factory import events as ev, work_item_branch
+from cowork.factory import branch_worktrees, engine_branch_use, events as ev, work_item_branch
+from cowork.factory.ask_answers import AskError
 from cowork.factory.ask_broker import finish_in_transaction, reopen_launch_ask
 from cowork.factory.claude_hook_mapping import TASK_NAME_MAX_CHARS, _task_name
+from cowork.factory.contract import QUEUED_START_MAX_BYTES
 from cowork.factory.event_stream import append_event
 from cowork.factory.models import AskRow, FactorySendRecordRow, FactorySessionRow, FactoryWorkItemRow
-from cowork.factory.queued_starts import read_queued_starts
+from cowork.factory.handoff_answers import HandoffStart
+from cowork.factory.queued_starts import HoldRequest, cancel_queued_start, hold_queued_start, read_queued_starts, require_queue
 from cowork.factory.snapshot import read_factory_state
+from cowork.factory.work_items import get_work_item_in_transaction
 from cowork.factory.write_path import read_transaction, write_transaction
 from tests.factory import test_handoff_answers as handoff
 from tests.factory import test_start_box
@@ -201,6 +206,36 @@ async def test_text_on_its_way_to_an_idle_build_keeps_the_queue(api, body, facto
         assert await _listed(client) == {"ready": [], "waiting": 1}
 
 
+async def test_an_idle_build_that_still_asks_something_keeps_the_queue(api, body, factory_home, parser):
+    async with api as client:
+        build, card = await _build_signed_off(client, body, factory_home)
+        _holder(factory_home, build, state="working")
+        await _put(client, card, build)
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            signed = db.exec(select(AskRow).where(AskRow.session_id == build, AskRow.kind == "sign_off")).one()
+            db.add(AskRow(**{**signed.model_dump(), "ask_id": "build-question", "opened_seq": 10_000, "kind": "question",
+                             "state": "open", "handoff": None, "decision": None, "answered_at": None,
+                             "go_used_at": None}))
+        _holder(factory_home, build, state="idle")
+        assert _shown(factory_home, card).waits_on == "turn"
+        assert await _listed(client) == {"ready": [], "waiting": 1}
+
+
+async def test_an_idle_engine_that_still_runs_an_operation_keeps_the_queue(api, body, factory_home, parser, monkeypatch):
+    """The engine takes its next turn before the projection reads working."""
+    async with api as client:
+        build, card = await _build_signed_off(client, body, factory_home)
+        _holder(factory_home, build, state="working", harness="codex_engine")
+        await _put(client, card, build)
+        _holder(factory_home, build, state="idle")
+        monkeypatch.setattr(branch_worktrees, "check_branch_input", lambda **_: None)
+        task = SimpleNamespace(id=build, factory_owned=True)
+        with engine_branch_use.engine_workspace_use(db_uri=factory_home.db_uri, task=task):
+            assert await _listed(client) == {"ready": [], "waiting": 1}
+        ready, = (await _listed(client))["ready"]
+        assert ready["ask_id"] == card.ask_id
+
+
 async def test_the_sign_offs_line_reaches_build_before_the_start(api, body, factory_home, parser):
     """An idle Build that hasn't read the sign-off's line yet still has that turn to run. A line that never arrived
     needs the person's Continue, so the queue asks for them."""
@@ -227,13 +262,17 @@ async def test_another_agent_in_the_folder_needs_a_new_click(api, body, factory_
         build, card = await _build_signed_off(client, body, factory_home)
         _holder(factory_home, build, state="working")
         # The card showed an agent that no longer holds the folder.
-        await _put(client, card, "earlier-build")
+        earlier = (await _put(client, card, "earlier-build")).json()["queued_at"]
         shown = _shown(factory_home, card)
         assert (shown.waits_on, shown.needs_you, shown.holder.session_id) == ("other_agent", True, build)
         # A new click replaces a queue that waits on the person, and not one that waits by itself.
         assert (await _put(client, card, build)).status_code == 200
         twice = await _put(client, card, build)
         assert (twice.status_code, twice.json()) == (409, {"reason": "already_queued"})
+        # A launch of the earlier click, which is the same in all but its time, starts nothing.
+        _holder(factory_home, build, state="idle")
+        late = await handoff._answer(client, card, "start", pick=PICK, memory_level="normal", queued_at=earlier)
+        assert (late.status_code, late.json()) == (409, {"reason": "queue_changed"})
 
 
 async def test_a_hold_returns_the_ask_to_the_person_until_their_click(api, body, factory_home, parser):
@@ -299,6 +338,11 @@ async def test_only_the_persons_click_on_a_hand_off_queues(api, body, factory_ho
         _holder(factory_home, build, state="working")
         for mark in ({"by_auto": True}, {"by_send_back": True}, {"queued_at": "2027-01-01T12:00:00Z"}):
             assert (await _put(client, card, build, **mark)).status_code == 422, mark
+        for level in ("refusal", "wait"):
+            check = {"code": "claude_signed_out", "level": level}
+            assert (await _put(client, card, build, accepted={"acknowledged_warnings": [check]})).status_code == 422, level
+        large = {"check_context": {"projectId": "x" * QUEUED_START_MAX_BYTES}}
+        assert (await _put(client, card, build, accepted=large)).status_code == 422
         reopened = await _put(client, card, build, opened_seq=card.opened_seq + 1)
         assert (reopened.status_code, reopened.json()) == (409, {"reason": "ask_reopened"})
         unproved = {name: value for name, value in START.items() if name not in WINDOW or name == "Authorization"}
@@ -316,15 +360,83 @@ async def test_only_the_persons_click_on_a_hand_off_queues(api, body, factory_ho
         assert (auto.status_code, auto.json()) == (409, {"reason": "auto_declined"})
         sent_back = await handoff._answer(client, card, "start", pick=PICK, by_send_back=True)
         assert (sent_back.status_code, sent_back.json()) == (409, {"reason": "go_changed"})
+        # The queue refuses them on its own too, on an ask that either could start without it.
+        with read_transaction(db_uri=factory_home.db_uri) as db:
+            row = db.get(AskRow, card.ask_id)
+            item = get_work_item_in_transaction(session=db, owner_user_id=OWNER, work_item_id=card.work_item_id)
+            for mark, reason in (({"by_auto": True}, "auto_declined"), ({"by_send_back": True}, "go_changed"), ({}, None)):
+                answer = HandoffStart(decision="start", opened_seq=card.opened_seq, pick=PICK, **mark)
+                if reason is None:
+                    require_queue(session=db, db_uri=factory_home.db_uri, row=row, item=item, answer=answer)
+                    continue
+                with pytest.raises(AskError) as refused:
+                    require_queue(session=db, db_uri=factory_home.db_uri, row=row, item=item, answer=answer)
+                assert refused.value.body == {"reason": reason}
 
 
-async def test_another_persons_queue_stays_out_of_the_list(api, body, factory_home, parser):
+async def test_a_click_that_could_never_start_is_not_queued(api, body, factory_home, parser):
+    """The ask of a sign-off, a work item that closed, a Codex pick made under another Project mode, and an agent that
+    takes no folder."""
+    engine = {"harness": "codex_engine", "model": "gpt", "effort": None, "ultracode": False, "engine_permission_mode": "read_only"}
+    async with api as client:
+        item_id, _ = await handoff._start_item(client, body, "feature")
+        await handoff._gate(client, item_id)
+        first = handoff._only_card(factory_home)
+        assert (await handoff._branch_start(client, first, pick=PICK)).status_code == 200
+        build = await handoff._launch_writer(client, first)
+        await handoff._gate(client, item_id, "sign_off")
+        sign_off = await _put(client, handoff._only_card(factory_home), build)
+        assert (sign_off.status_code, sign_off.json()) == (409, {"reason": "not_queueable"})
+        assert (await handoff._answer(client, handoff._only_card(factory_home), "sign_off")).status_code == 200
+        await handoff._gate(client, item_id)
+        card = handoff._only_card(factory_home)
+        _holder(factory_home, build, state="working")
+        mode = await _put(client, card, build, pick=engine)
+        assert (mode.status_code, mode.json()) == (409, {"reason": "go_changed"})
+        with write_transaction(db_uri=factory_home.db_uri) as db:
+            db.get(FactoryWorkItemRow, item_id).state = "done"
+        closed = await _put(client, card, build)
+        assert (closed.status_code, closed.json()) == (409, {"reason": "not_open"})
+
+
+async def test_an_agent_that_takes_no_folder_is_not_queued(api, body, factory_home):
+    async with api as client:
+        item_id, _ = await handoff._start_item(client, body, "general")
+        await handoff._gate(client, item_id)
+        card = handoff._only_card(factory_home)
+        assert card.proposal.flow_agent == "answer"
+        reader = await _put(client, card, "earlier-agent")
+        assert (reader.status_code, reader.json()) == (409, {"reason": "not_queueable"})
+
+
+async def test_a_closing_work_items_queue_waits(api, body, factory_home, parser):
+    async with api as client:
+        build, card = await _build_signed_off(client, body, factory_home)
+        _holder(factory_home, build, state="working")
+        assert (await _put(client, card, build)).status_code == 200
+        _holder(factory_home, build, state="idle")
+        for pending, waiting in (("cleanup", 1), (None, 0)):
+            with write_transaction(db_uri=factory_home.db_uri) as db:
+                db.get(FactoryWorkItemRow, card.work_item_id).pending_close = pending
+            listed = await _listed(client)
+            assert (len(listed["ready"]), listed["waiting"]) == (1 - waiting, waiting)
+
+
+async def test_another_person_neither_lists_nor_ends_the_queue(api, body, factory_home, parser):
     async with api as client:
         build, card = await _build_signed_off(client, body, factory_home)
         _holder(factory_home, build, state="working")
         assert (await _put(client, card, build)).status_code == 200
     other = read_queued_starts(db_uri=factory_home.db_uri, owner="someone-else")
     assert (other.ready, other.waiting) == ([], 0)
+    queued_at = _shown(factory_home, card).queued_at
+    hold = HoldRequest(queued_at=queued_at, hold={"code": "checks"})
+    for change in (lambda **ask: cancel_queued_start(**ask, queued_at=queued_at), lambda **ask: hold_queued_start(**ask, request=hold)):
+        with pytest.raises(AskError) as refused:
+            change(db_uri=factory_home.db_uri, owner="someone-else", ask_id=card.ask_id)
+        assert (refused.value.status_code, refused.value.body) == (404, {"detail": "ask_not_found"})
+    shown = _shown(factory_home, card)
+    assert (shown.queued_at, shown.hold) == (queued_at, None)
 
 
 async def test_a_branch_start_records_its_go_only_while_the_queue_stands(api, body, factory_home, parser, monkeypatch):
