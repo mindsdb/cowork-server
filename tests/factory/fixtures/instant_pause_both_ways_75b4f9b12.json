@@ -1,0 +1,316 @@
+{
+  "commit": "75b4f9b1283b305013af87ecb5f52ed4406d539b",
+  "outcomes": [
+    {
+      "cell": "Claude Code tab: Pause in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Codex tab: Pause in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Code mode: Pause in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Anton: Pause in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: Pause in a turn with its sign-off open",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Code mode: Pause in a turn with its sign-off open",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: another session's message opens a turn before the note",
+      "worked_on": 5,
+      "keys": 2,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: a background task's notice opens a turn before the note",
+      "worked_on": 5,
+      "keys": 2,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Code mode: a message that waited in Code's queue runs as the turn ends",
+      "worked_on": 5,
+      "keys": 2,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: a command it left in the background finishes once it is Paused",
+      "worked_on": 5,
+      "keys": 2,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note",
+        "stopping: stopping_turn",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: Pause while it waits for a background task, which then finishes",
+      "worked_on": 5,
+      "keys": 1,
+      "shown": [
+        "waiting_outside: background_tasks",
+        "waiting_outside: stop_wrap_up_waits_outside",
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: its turn outlives the key",
+      "worked_on": 240,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stop_wrap_up_unfinished (turn_running)",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: its turn ends 15 s after the click, once its tool lets go",
+      "worked_on": 15,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Codex tab: the hook that reports its turn's end never runs",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stop_wrap_up_unfinished (turn_running)"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: Cowork restarts as the Pause is clicked",
+      "worked_on": 70,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stop_wrap_up_unfinished (turn_running)",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: its note takes 100 s",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: its note takes 3 min",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopping: stop_wrap_up_unfinished (note_running)",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: the user sends a prompt of their own before the note",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Codex tab: the user sends a prompt of their own before the note",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Code mode: the user sends a prompt of their own before the note",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: a permission ask stays open",
+      "worked_on": 120,
+      "keys": 0,
+      "shown": [
+        "needs_you: stop_wrap_up_waits_ask"
+      ]
+    },
+    {
+      "cell": "Codex tab: a permission ask stays open",
+      "worked_on": 120,
+      "keys": 0,
+      "shown": [
+        "needs_you: stop_wrap_up_waits_ask"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: a usage limit holds its turn",
+      "worked_on": 120,
+      "keys": 0,
+      "shown": [
+        "limit_reached: stop_wrap_up_waits_limit"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: the user's unsent text sits in the box",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopping: stop_wrap_up_waits_draft"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: Pause on an idle agent",
+      "worked_on": 0,
+      "keys": 0,
+      "shown": [
+        "stopped: stopped"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: its work item closes, which waits for the turn's end",
+      "worked_on": 60,
+      "keys": 0,
+      "shown": [
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: another session's message reaches the Paused agent",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "stopping: stopping_turn",
+        "stopping: stopping_wrap_up",
+        "stopped: stopped_wrote_note",
+        "working: working",
+        "idle: idle"
+      ]
+    },
+    {
+      "cell": "Claude Code tab: Stop in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "working: stopping_now",
+        "stopped: stopped"
+      ]
+    },
+    {
+      "cell": "Codex tab: Stop in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "working: stopping_now",
+        "stopped: stopped"
+      ]
+    },
+    {
+      "cell": "Code mode: Stop in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "working: stopping_now",
+        "stopped: stopped"
+      ]
+    },
+    {
+      "cell": "Anton: Stop in the middle of a turn",
+      "worked_on": 0,
+      "keys": 1,
+      "shown": [
+        "working: stopping_now",
+        "stopped: stopped"
+      ]
+    }
+  ]
+}
