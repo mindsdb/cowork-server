@@ -68,9 +68,9 @@ class Play:
         self.worked_on = 0
         self.keys = 0
         self.shown: list[str] = []
-        #: Whether a key ends the turn, and whether desktop main hears that it did.
+        #: Whether a key ends the turn, and whether the hook that reports a turn's end runs.
         self.key_works = True
-        self.key_heard = True
+        self.end_heard = True
         self.note_seconds = NOTE_SECONDS
         self.source = events.STREAM_SOURCES.get(harness, "hook")
 
@@ -97,6 +97,9 @@ class Play:
         self.look()
 
     def ends(self, reason: str = "stop", *, background: int = 0) -> None:
+        if not self.end_heard:
+            self.turn = None
+            return
         if self.turn == "note":
             append_event(db_uri=self.world.uri, event=events.ResumeCardWritten(
                 **self.scope, at=self.world.at, data=events.ResumeCardWrittenData(page_id="page-1", version=1)))
@@ -125,10 +128,7 @@ class Play:
             self.starts("note", opened_by="wrap_up", seconds=self.note_seconds)
             return
         self.world.receipt(command, "awaiting_confirmation" if self.harness in STREAMS else "dispatched")
-        if self.turn and self.key_works and not self.key_heard:
-            # The turn is over, and the hook that says so never ran.
-            self.turn = None
-        elif self.turn and self.key_works:
+        if self.turn and self.key_works:
             self.ends("interrupt")
             if command["how"] == "now" and self.harness == "claude_code":
                 # The agent list reads idle, which ends a Stop's watch.
@@ -251,7 +251,7 @@ def slow_to_end(world: World) -> list[PauseOutcome]:
 
 def unheard_end(world: World) -> list[PauseOutcome]:
     play = Play(world, "unheard", "codex_tab")
-    play.key_heard = False
+    play.end_heard = False
     play.ends_at = world.at + timedelta(seconds=10)
     play.click()
     play.run(300)
