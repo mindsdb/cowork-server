@@ -39,11 +39,11 @@ def desktop(factory_home, monkeypatch):
         client.close()
 
 
-def agent(uri, name, *, owner="owner", state="working", harness="claude_code"):
+def agent(uri, name, *, owner="owner", state="working", harness="claude_code", flow_agent="coordinator"):
     scope = dict(user_id=owner, project_id="project", session_id=name, harness=harness)
     append_event(db_uri=uri, event=events.SessionLaunching(
         **scope, source="launcher", data=events.SessionLaunchingData(
-            name=name, mode="manual", flow_agent="coordinator", launch_mode="own_login" if harness == "claude_code" else None,
+            name=name, mode="manual", flow_agent=flow_agent, launch_mode="own_login" if harness == "claude_code" else None,
         ),
     ))
     if state == "starting":
@@ -281,6 +281,31 @@ def test_reload_observes_the_issued_key_without_reclaiming_it(desktop, factory_h
         assert desktop.post(STOP_ALL_NOW_PATH, headers=HEADERS).json()["commands"] == []
     assert observe(desktop, command, "stopped").status_code == 204
     assert desktop.post(STOP_READY_PATH, headers=HEADERS).json()["watches"] == []
+
+
+@pytest.mark.parametrize(("user_stop", "state"), [(True, "stopped"), (False, "working")])
+def test_an_interrupt_claude_code_reported_confirms_a_stop_its_agent_list_reads_busy(desktop, factory_home, user_stop, state):
+    """Claude Code's agent list reads an interrupted session busy for as long as its background task runs. Its own
+    Interrupt hook, for the key in the terminal, then confirms the stop. An Interrupt that names no key doesn't."""
+    uri = factory_home.db_uri
+    scope = agent(uri, "busy", flow_agent="build")
+    command, = desktop.post(STOP_NOW_PATH, headers=HEADERS, json={"session_id": "busy"}).json()["commands"]
+    for outcome in ("authorized", "dispatched"):
+        assert observe(desktop, command, outcome).status_code == 204
+    append_event(db_uri=uri, event=events.TurnEnded(**scope, source="hook", data=events.TurnEndedData(
+        turn_index=1, reason="interrupt", user_stop=user_stop, by_user=True,
+    )))
+
+    def now():
+        return read_session_state(db_uri=uri, user_id="owner", project_id="project", session_id="busy")
+
+    # A message that Claude Code still queues opens its turn within this wait, so the hook alone confirms nothing.
+    assert now() == "working"
+    assert observe(desktop, command, "force_offered").status_code == 204
+    assert now() == state
+    stops = [(row.data["attempt_id"], row.data["how"], row.data["turn_index"]) for row in events_after(db_uri=uri, after=0)
+             if row.kind == "stopped"]
+    assert stops == ([(command["attempt_id"], "now", 1)] if user_stop else [])
 
 
 @pytest.mark.parametrize(("written", "how"), [(True, "force"), (False, "now")])

@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from cowork.factory.reply_waits import ReplyQuestion, last_question
 from cowork.schemas.responses import AskUserQuestion, Role
 
 #: The thought roles that start a tool call, by the tool family they name.
@@ -186,6 +187,7 @@ class AntonEnded(_Frame):
     failed: bool
     code: str | None = None
     reply: str | None = None
+    question: ReplyQuestion | None = None
 
 
 AntonCapture = (AntonCreated | AntonThought | AntonToolOutcome | AntonCompacted | AntonAskUser | AntonAskAnswered
@@ -224,16 +226,18 @@ def capture_frame(*, event_type: str, data: dict[str, Any], tray_input: bool = F
         if event_type == "response.ask_user_answered":
             return AntonAskAnswered.model_validate(data)
         if event_type == "response.completed":
-            reply = None
-            if tray_input and data.get("response"):
+            reply = question = None
+            if data.get("response"):
                 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
                 from cowork.schemas.responses import Response
 
                 response = Response.model_validate(data["response"])
-                reply = "".join(part.text for item in response.output if item.role == "assistant"
-                                for part in item.content if part.type == "output_text")
-                reply = redact_text(reply)[:MAX_SANITIZED_STRING_CHARS] or None
-            return AntonEnded(failed=False, reply=reply)
+                text = "".join(part.text for item in response.output if item.role == "assistant"
+                               for part in item.content if part.type == "output_text")
+                question = last_question(text)
+                if tray_input:
+                    reply = redact_text(text)[:MAX_SANITIZED_STRING_CHARS] or None
+            return AntonEnded(failed=False, reply=reply, question=question)
         if event_type == "response.failed":
             code = data.get("code")
             return AntonEnded(failed=True, code=code if isinstance(code, str) and code else None)

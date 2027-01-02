@@ -88,10 +88,10 @@ class QuestionError(Exception):
 
 
 #: What an ``ask_user`` call whose question reached its deadline returns, once the deadline kept the question as a
-#: card in the user's Inbox (``cowork.factory.kept_asks``). The user's answer from that card reaches the agent later
+#: card on the agent's page (``cowork.factory.kept_asks``). The user's answer from that card reaches the agent later
 #: as a line Cowork types.
 ASK_USER_TIMEOUT_TEXT = (
-    "no_answer: the user didn't answer in time. The question stays in the user's Inbox, and the user's"
+    "no_answer: the user didn't answer in time. The question stays on your page in Cowork, and the user's"
     " answer may come later as a message from Cowork. Don't ask the same question again."
 )
 
@@ -370,7 +370,7 @@ class QuestionCalls:
             return hold.wait
 
     def _kept_at_deadline(self, *, ask_id: str) -> bool:
-        """Whether the deadline expired the call's question and kept it as a card in the user's Inbox. Either clock
+        """Whether the deadline expired the call's question and kept it as a card on the agent's page. Either clock
         may fire first: the call's own timer, or a snapshot's ``settle_deadlines`` on the wall clock."""
         with read_transaction(db_uri=self.db_uri) as db:
             row = db.get(AskRow, ask_id)

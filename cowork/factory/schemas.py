@@ -17,6 +17,7 @@ from cowork.factory.go_records import GoPick
 from cowork.factory.inbox_new import UnreadEntry
 from cowork.factory.library_contracts import PageId
 from cowork.factory.measurement_contracts import CoverageUnpricedReason, Effort, Maker, TurnSource
+from cowork.factory.reply_waits import ReplyWait
 from cowork.factory.session_state import SessionRow
 from cowork.factory.work_item_contracts import CloseHandoff, CoordinatorSuggestion, WorkItem, WorkItemRepository
 
@@ -277,6 +278,9 @@ class SnapshotSessionRow(SessionRow):
     #: Text of Cowork's still starts the Idle agent's next turn (``agent_rest.texts_on_their_way``), as a close counts
     #: it, so the window reads the agent Working. False on an agent that isn't Idle.
     text_on_its_way: bool = False
+    #: The question the reader's own Idle agent ended its turn on and waits for a reply to (``reply_waits.reply_wait``).
+    #: The window lists its work item under Needs you, with a box for the reply. Left out when there is none.
+    reply_wait: ReplyWait | None = Field(default=None, exclude_if=lambda value: value is None)
     #: In org mode, the person whose agent it is; left out on the desktop.
     author_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     #: The window may start this agent again now for the picks it saved, which ``runs_on`` says the agent's process

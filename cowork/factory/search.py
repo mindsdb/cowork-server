@@ -29,6 +29,8 @@ from cowork.factory.measurement_contracts import Effort
 from cowork.factory.models import (
     AskRow, FactorySessionRow, FactoryWorkItemMember, FactoryWorkItemRow, LibraryPageRow, MailMessage, PageVersionRow,
 )
+from cowork.factory.queued_starts import waiting_by_themselves
+from cowork.factory.reply_waits import items_waiting_for_reply
 from cowork.factory.session_state import SessionState, StateGroup, state_group
 from cowork.factory.snapshot import handoffs_under_way
 from cowork.factory.stage_steps import CUSTOMIZABLE_STAGES, FACTORY_STOPS, StageStep, default_steps
@@ -41,8 +43,8 @@ from cowork.factory.write_path import read_transaction
 # The desktop mirrors the route and these four hit kinds.
 FACTORY_SEARCH_PATH = "/api/v1/search/factory"
 _GROUP_LIMIT = 25
-# A session-close prompt and a kept card still need the user's answer while their agent keeps running.
-SEARCH_BLOCKING_ASK_KINDS = frozenset(get_args(AskKind)) - NONBLOCKING_ASK_KINDS | {"session_close", "kept_ask"}
+# A session-close prompt still needs the user's answer while its agent keeps running.
+SEARCH_BLOCKING_ASK_KINDS = frozenset(get_args(AskKind)) - NONBLOCKING_ASK_KINDS | {"session_close"}
 
 
 class _Hit(BaseModel):
@@ -199,6 +201,8 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
     ).where(
         ask.c.user_id == owner, ask.c.state == "open", ask_item_id.is_not(None),
         ask.c.kind.in_(SEARCH_BLOCKING_ASK_KINDS), ~of_sub_session,
+        # A Start that waits by itself for its folder asks nothing of the person.
+        ask.c.ask_id.not_in(waiting_by_themselves(session=session, owner=owner)),
     )
     blocking = tuple_(item.project_id, item.id).in_(waits)
     # Build account-scoped lists of projected and joined items, then match each work
@@ -224,11 +228,12 @@ def _work_items(*, session: Session, owner: str, audience: Audience | None, need
             tuple_(item.project_id, item.id).in_(select(agents.c.project_id, agents.c.joined_id).where(agents.c.joined_id.is_not(None))),
         )
 
-    # An open item needs the user while it holds a blocking ask or an agent that waits on the user,
+    # An open item needs the user while it holds a blocking ask or an agent that waits on the user, for a reply too,
     # other than a sub-session's.
     # cowork's src/renderer/cowork/factory/inbox/inboxModel.ts holds the side bar's copy of this rule in
     # buildEntries and workItemStanding: change both together.
-    needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents))
+    asks_in_reply = item.id.in_(items_waiting_for_reply(session=session, owner=owner))
+    needs_you = item.state.not_in(CLOSED_WORK_ITEM_STATES) & (blocking | has_agent(agents=needs_you_agents) | asks_in_reply)
     exact_id = _id_match(item_id=item.id, needle=needle)
     query = select(
         item.id, item.owner_user_id, item.project_id, item.title, item.item_type, item.state, item.work_kind,

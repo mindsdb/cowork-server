@@ -44,6 +44,7 @@ from cowork.factory.contract import (
 )
 from cowork.factory.library_contracts import PageActorKind, PageId
 from cowork.factory.measurement_contracts import Effort, EventSource, RequestRecord, TurnOpener
+from cowork.factory.reply_waits import ReplyQuestion
 from cowork.factory.send_record_contracts import SendBox, SendRecordReason, SendRecordState
 from cowork.factory.stage_steps import StageStep
 from cowork.factory.tray_contracts import TrayReason, TraySendState
@@ -335,6 +336,8 @@ class TurnStartedData(EventData):
 class BackgroundTasks(EventData):
     count: int = Field(ge=0)
     types: list[str] = Field(default_factory=list)
+    #: The first task's command, or its description when it names no command, for the line that says what still runs.
+    name: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SessionCrons(EventData):
@@ -390,6 +393,8 @@ class TurnEndedData(EventData):
     #: whose screen showed nothing of the turn (``tray_phantoms``).
     restored: bool = Field(default=False, exclude_if=lambda value: not value)
     reply: str | None = None
+    #: The question the whole reply ends on, read before the event's bounds cut the reply (``reply_waits.last_question``).
+    question: ReplyQuestion | None = Field(default=None, exclude_if=lambda value: value is None)
     #: From a Claude Code Stop only.
     background_tasks: BackgroundTasks | None = None
     session_crons: SessionCrons | None = None

@@ -7,7 +7,7 @@ import pytest
 
 from cowork.factory import anton_events, anton_ticket_line, events, sub_session_reports
 from cowork.factory.contract import FACTORY_SEND_RECORD_PATH, SESSION_SUB_SESSION_REPORT_PATH
-from cowork.factory.inbox_new import _waits_for_nothing
+from cowork.factory.inbox_new import waits_for_nothing
 from cowork.factory.models import FactorySessionRow
 from cowork.factory.records_delete import delete_agent_records
 from cowork.factory.write_path import read_transaction, write_transaction
@@ -58,7 +58,7 @@ async def _typed(world, session_id: str, record_id: str) -> None:
 
 def _waits(world, session_id: str) -> bool:
     with read_transaction(db_uri=world.db_uri) as db:
-        return not _waits_for_nothing(session=db, session_id=session_id, work_item_id=world.item_id)
+        return not waits_for_nothing(session=db, session_id=session_id, work_item_id=world.item_id)
 
 
 async def test_the_mail_of_the_turn_its_line_opens_is_the_report(build, session):  # noqa: F811

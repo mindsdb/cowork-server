@@ -11,6 +11,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import and_, or_
 from sqlmodel import col, select
 
 from cowork.factory import events
@@ -25,7 +26,9 @@ logger = logging.getLogger(__name__)
 
 #: How long an agent sits Idle with no input from the user before it waits for the user.
 IDLE_WAIT = timedelta(seconds=60)
-#: The harnesses with no wait hook of their own; Claude Code sends ``idle_prompt``.
+#: The harnesses with no wait hook of their own. Claude Code sends ``idle_prompt``, which isn't certain to come, so the
+#: watch also emits the wait of a Claude Code agent whose reply ended on a question (``reply_waits``). That wait never
+#: marks New, which stays the hook's.
 SIDECAR_WAIT_HARNESSES = ("codex_engine", "codex_tab", "anton")
 _PASS_SECONDS = 5
 
@@ -53,13 +56,18 @@ def idle_wait_source_id(*, session_id: str, state_since: str) -> str:
 
 
 def emit_idle_waits(*, db_uri: str, now: datetime | None = None) -> int:
-    """Emit ``waiting.user`` once for each agent without a wait hook that sat Idle for ``IDLE_WAIT``. A wait already
-    stored for the agent's Idle stretch is skipped in the read, so an agent that stays Idle costs no write."""
+    """Emit ``waiting.user`` once for each agent without a wait hook, or that asked in its reply, that sat Idle for
+    ``IDLE_WAIT``. A wait already stored for the agent's Idle stretch is skipped in the read, so an agent that stays
+    Idle costs no write."""
     at = now or datetime.now(UTC)
     with read_transaction(db_uri=db_uri) as session:
         rows = session.exec(select(FactorySessionRow).where(
-            col(FactorySessionRow.projection)["harness"].as_string().in_(SIDECAR_WAIT_HARNESSES),
             col(FactorySessionRow.projection)["state"].as_string() == "idle",
+            or_(
+                col(FactorySessionRow.projection)["harness"].as_string().in_(SIDECAR_WAIT_HARNESSES),
+                and_(col(FactorySessionRow.projection)["reply_question"]["text"].as_string().is_not(None),
+                     col(FactorySessionRow.projection)["reply_waits_since"].as_string().is_(None)),
+            ),
         )).all()
         waits = {
             idle_wait_source_id(session_id=row.session_id, state_since=since): row for row in rows
@@ -75,7 +83,9 @@ def emit_idle_waits(*, db_uri: str, now: datetime | None = None) -> int:
             events.WaitingUser(
                 user_id=row.user_id, project_id=row.project_id, session_id=row.session_id,
                 harness=row.projection["harness"], work_item_id=row.projection.get("work_item_id"), source="sidecar",
-                source_event_id=source_id, data=events.WaitingUserData(marked_new=not in_view(session_id=row.session_id)),
+                source_event_id=source_id, data=events.WaitingUserData(
+                    marked_new=row.projection["harness"] in SIDECAR_WAIT_HARNESSES and not in_view(session_id=row.session_id),
+                ),
             )
             for source_id, row in waits.items() if source_id not in waited
         ]

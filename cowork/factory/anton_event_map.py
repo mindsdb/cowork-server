@@ -16,6 +16,7 @@ from cowork.factory.ask_broker import AGENT_FAILED, AGENT_INTERRUPTED, COWORK_RE
 from cowork.factory.contract import EngineWithdrawal
 from cowork.factory.events import CHAT_DELETED_REASON
 from cowork.factory.measurement_contracts import TurnOpener
+from cowork.factory.reply_waits import ReplyQuestion
 from cowork.handlers.turn_errors import GENERIC_TURN_ERROR_CODE
 from cowork.streaming.turn_observers import TurnEnding, TurnPicks
 
@@ -105,7 +106,8 @@ def compacted(*, scope: AntonScope, run_id: str, at: datetime, count: int) -> ev
 
 
 def turn_ended(*, scope: AntonScope, run_id: str, at: datetime, turn_index: int, plan: TurnEndPlan,
-               code: str | None, reply: str | None = None) -> list[events.FactoryEvent]:
+               code: str | None, reply: str | None = None,
+               question: ReplyQuestion | None = None) -> list[events.FactoryEvent]:
     """The ending's ``failed``, when it failed, and its ``turn.ended``."""
     written: list[events.FactoryEvent] = []
     if plan.failed:
@@ -115,7 +117,8 @@ def turn_ended(*, scope: AntonScope, run_id: str, at: datetime, turn_index: int,
         ))
     written.append(events.TurnEnded(
         **scope.envelope(source_event_id=f"{run_id}:end"), at=at,
-        data=events.TurnEndedData(turn_index=turn_index, reason=plan.reason, cut=plan.cut, reply=reply),
+        data=events.TurnEndedData(turn_index=turn_index, reason=plan.reason, cut=plan.cut, reply=reply,
+                                  question=question if plan.reason == "stop" else None),
     ))
     return written
 

@@ -11,6 +11,7 @@ from cowork.coding.contracts import (
 from cowork.factory import events
 from cowork.factory.engine_capture import SHELL_COMMAND_FIELD
 from cowork.factory.models import EngineAdapterCursor, FactoryEventRow
+from cowork.factory.reply_waits import ReplyQuestion
 from cowork.factory.shell_commands import shown_command
 
 
@@ -35,6 +36,7 @@ class EngineData(BaseModel):
     initial_mode: PermissionMode | None = Field(default=None, alias="factory_initial_mode")
     initial_model: str | None = Field(default=None, alias="factory_initial_model")
     tray_reply: str | None = Field(default=None, alias="factory_tray_reply")
+    question: ReplyQuestion | None = Field(default=None, alias="factory_question")
     terminal_status: SessionStatus | None = Field(default=None, alias="factory_terminal_status")
 
 
@@ -203,7 +205,7 @@ def project_engine_event(
         # A question's record carries the question's own status, such as its
         # timer's "expired", never the turn's.
         return
-    terminal_fields = {"status", "factory_terminal_status", "factory_tray_reply"}
+    terminal_fields = {"status", "factory_terminal_status", "factory_tray_reply", "factory_question"}
     data = EngineData.model_validate({k: v for k, v in raw.data.items() if k in terminal_fields})
     if raw.turn_id and raw.turn_id != cursor.turn_id:
         return
@@ -225,4 +227,5 @@ def project_engine_event(
         cursor.cancel_requested = False
         yield events.TurnEnded(**envelope, at=raw.timestamp, data=events.TurnEndedData(
             turn_index=cursor.turn_index, reason=reason, reply=data.tray_reply,
+            question=data.question if reason == "stop" else None,
         ))

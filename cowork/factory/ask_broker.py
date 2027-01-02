@@ -284,6 +284,7 @@ def finish_in_transaction(*, session: Session, row: AskRow, state: TerminalState
     at = at or datetime.now(UTC)
     row.state = state
     row.closed_at = at
+    row.queued_start = None
     if row.kind == "sign_off" or (row.kind == "next_agent" and (state != "answered" or row.decision != "start")):
         # A sign-off's picks menu previews the ports of the agent its Sign off opens (``branch_worktrees._opening``).
         # They go with the sign-off, so the next agent's ask takes the same free numbers when it opens.
@@ -655,7 +656,7 @@ def _apply_deadline(*, session: Session, row: AskRow, now: datetime, stopped_wai
         from cowork.factory.kept_asks import keep_in_transaction
 
         finish_in_transaction(session=session, row=row, state="expired", source="sidecar", at=now)
-        # The tool call that waited stops waiting, and the request stays in the user's Inbox as a kept card.
+        # The tool call that waited stops waiting, and the request stays on the agent's page as a kept card.
         keep_in_transaction(session=session, row=row, cut="timeout", reason=None)
         return window_conflict(row=row)
     if action == "tab_only":

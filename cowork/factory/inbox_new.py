@@ -163,7 +163,7 @@ def _previous(*, session: Session, row: FactoryEventRow, work_item_id: str, sett
     return session.exec(earlier.order_by(col(FactoryEventRow.seq).desc()).limit(1)).first()
 
 
-def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
+def holds_hand_off(*, session: Session, session_id: str | None) -> bool:
     """Whether the agent holds an open Next agent or Sign off ask, or has written its closing note, whose line says
     more than a wait after it. A closing note closes as it opens (``handoffs.finish_final_handoff``), and the agent
     it ends waits with nothing left to do."""
@@ -178,7 +178,7 @@ def _holds_hand_off(*, session: Session, session_id: str | None) -> bool:
     return wrote_closing_note(session=session, session_id=session_id)
 
 
-def _waits_for_nothing(*, session: Session, session_id: str | None, work_item_id: str) -> bool:
+def waits_for_nothing(*, session: Session, session_id: str | None, work_item_id: str) -> bool:
     """Whether the agent's wait holds up nothing: its work item has closed, it is a sub-session that sent its report, or
     another launch now runs the work item's flow, as Answer does once Plan has signed off. A Build part's own launch runs its part's step
     (``handoffs.current_flow_session``)."""
@@ -339,8 +339,8 @@ def _event_line(*, session: Session, row: FactoryEventRow, work_item_id: str) ->
         case "waiting.user" if data.get("marked_new") is True:
             # A hand-off often leaves its agent waiting, and the hand-off's line keeps the next step's name. An agent
             # whose step another launch now runs waits on nothing the person has to do.
-            if (_holds_hand_off(session=session, session_id=row.session_id)
-                    or _waits_for_nothing(session=session, session_id=row.session_id, work_item_id=work_item_id)):
+            if (holds_hand_off(session=session, session_id=row.session_id)
+                    or waits_for_nothing(session=session, session_id=row.session_id, work_item_id=work_item_id)):
                 return None
             return NewLine(code="waiting", params=NewLineParams(agent=agent))
         case "report.written" if data.get("report_kind") in ("findings", "plan", "answer"):

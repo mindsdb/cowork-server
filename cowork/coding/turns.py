@@ -12,6 +12,7 @@ from typing import Any
 from cowork.factory.input_contracts import EngineSubmission
 from cowork.factory.engine_branch_use import engine_workspace_use
 from cowork.factory.prompt_origins import save_engine_input
+from cowork.factory.reply_waits import ReplyQuestion, last_question
 from cowork.factory.project_extra_folders import ExtraFolderUnavailable
 from cowork.coding.context import EngineFailure, classify_engine_failure, safe_engine_error
 from cowork.coding.contracts import CodingEvent, CodingSession, EventType, PermissionMode, SessionStatus, utc_now
@@ -66,6 +67,8 @@ class RunningTurn:
     # A reply may arrive before Codex acknowledges the steer. Only a confirmed receipt may persist it.
     pending_tray_steers: set[str] = field(default_factory=set)
     final_tray_reply: str | None = None
+    #: The question a Factory agent's turn ended on in its reply (``cowork.factory.reply_waits``).
+    final_question: ReplyQuestion | None = None
 
     def route_steer(
         self,
@@ -291,6 +294,8 @@ class TurnExecutor:
                         # The engine can report "completed" after the user pressed Stop.
                         if session.factory_owned:
                             terminal_event.data["factory_terminal_status"] = status.value
+                            if reservation and reservation.final_question is not None:
+                                terminal_event.data["factory_question"] = reservation.final_question.model_dump(mode="json")
                         if tray_reply:
                             terminal_event.data["factory_tray_reply"] = tray_reply
                 finished_status = status
@@ -494,6 +499,8 @@ class TurnExecutor:
                 from cowork.coding.redaction import MAX_SANITIZED_STRING_CHARS, redact_text
 
                 running.final_tray_reply = redact_text(last_reply)[:MAX_SANITIZED_STRING_CHARS]
+            if running and start_recorded and isinstance(last_reply, str):
+                running.final_question = last_question(last_reply)
         return terminal_status(final_status, cancelled), terminal_event, error_text
 
     def _record_failure(

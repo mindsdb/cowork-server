@@ -34,6 +34,7 @@ from cowork.factory.models import (
 )
 from cowork.factory.notifier import notifier_for
 from cowork.factory.prompt_origins import opens_with_start_line, start_line_spans
+from cowork.factory.reply_waits import last_question
 from cowork.factory.session_launches import after_launch, last_launch_state_in_transaction, runs_the_trust_step
 from cowork.factory.session_state import SessionProjection
 from cowork.factory.session_wrap_up import text_typed
@@ -367,6 +368,7 @@ def _map(*, db: Session, state: FactoryClaudeHookState, payload: inputs.CodexHoo
             event = events.TurnEnded(**envelope, source_event_id=key, data=events.TurnEndedData(
                 turn_index=_current_turn(db=db, state=state, payload=payload),
                 reason="stop" if stop else "interrupt", reply=payload.last_assistant_message if stop else None,
+                question=last_question(payload.last_assistant_message) if stop else None,
             ))
         case inputs.AfterTool():
             success = not (isinstance(payload.tool_response, dict) and payload.tool_response.get("isError") is True)

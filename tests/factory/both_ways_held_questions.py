@@ -106,7 +106,7 @@ class HeldWorld(World):
         """What the call returned, in words that both commits share."""
         text = await self.call_result(name)
         said = ("answered" if text.endswith("answered") else "no answer, and it stays in the Inbox"
-                if "stays in the user's Inbox" in text else "no answer")
+                if "stays in the user's Inbox" in text or "stays on your page in Cowork" in text else "no answer")
         self.results.append(f"{name}'s call: {said}")
 
     async def answer_and_finish(self, name: str) -> None:
