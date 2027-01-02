@@ -1299,7 +1299,8 @@ def _observe_hook(
             # The draft PR ask in place of a permission card. The call reuses it, and the tool runs its own checks.
             kind = "reaches_people"
             grant = Grant(type="mcp_tool", tool_name=tool)
-            draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent)
+            draft_pr = hook_draft_pr(fields=payload.tool_input, agent=scope.flow_agent,
+                                     open_pr=hook.draft_check.open_pr if hook.draft_check is not None else None)
             if draft_pr is not None:
                 summary = ask_summary(draft=draft_pr)
             actionable = bool(payload.prompt_id) and inbox_answers(launch.data.get("harness_version"))

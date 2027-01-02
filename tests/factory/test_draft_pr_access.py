@@ -532,7 +532,8 @@ async def test_a_fine_grained_pr_refusal_marks_the_credential_used_for_that_requ
 
     def rotate_during_request(request):
         response = respond(request)
-        if response.status_code == 403:
+        # The read before the ask can be refused too, but only a refusal after the push marks the credential.
+        if response.status_code == 403 and world.github.pushes:
             world.github.stored["work"] = {"_method": "fine-grained-pat", "access_token": "github_pat_replacement_fixture"}
         return response
 

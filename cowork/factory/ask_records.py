@@ -534,7 +534,8 @@ DraftPrTestResult = Annotated[DraftPrTestsWithoutFailures | DraftPrFailedTests, 
 class DraftPr(BaseModel):
     """What a draft PR ask's Allow once pushes and opens: ``head`` pushed to ``repo``, and a draft PR into ``base``
     whose title is ``title`` and whose body is ``body`` followed by ``published_body_tail``. When the branch already
-    has an open or draft PR, the allow pushes ``head`` and returns that PR, whose title and body stay as they were.
+    has an open or draft PR, ``open_pr`` holds its number, and the allow pushes ``head`` and returns that PR, whose
+    title and body stay as they were.
     ``merge_after`` names the work item's PRs that merge first, as ``owner/name#number``. ``agent`` is the work item's
     agent that asks. Mirrored in cowork's src/shared/factory-contract.ts (``DraftPr``, read by ``readDraftPr``)."""
 
@@ -551,6 +552,9 @@ class DraftPr(BaseModel):
     #: isn't empty, exactly as GitHub gets them. ``pr_create_draft`` computes them before its ask opens, so a tab's
     #: hook, which opens its ask before the call, never holds any. Left off when empty.
     published_body_tail: str = Field(default="", exclude_if=lambda value: not value)
+    #: The branch's open or draft PR on ``repo`` when the ask opened, as GitHub listed it. Left off when it has none, or
+    #: when GitHub didn't answer.
+    open_pr: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     #: Set on the answered ask when its Allow once didn't end with a PR on the work item. Left off until then.
     failure: DraftPrFailure | None = Field(default=None, exclude_if=lambda value: value is None)
 

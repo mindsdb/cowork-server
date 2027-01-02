@@ -103,13 +103,13 @@ async def test_allow_once_pushes_the_branch_and_opens_one_draft_pr_with_exactly_
     assert (row.kind, row.source, row.session_id, row.answerable_in) == ("reaches_people", "mcp", "build-1", ["inbox", "tab"])
     assert row.grant == GRANT
     assert shown == {**CALL, "agent": "build"}
-    assert row.summary == f"Push {BRANCH} and open a draft PR on acme/alpha into main?"
+    assert row.summary == "Open a draft PR on acme/alpha?"
     # The window's snapshot carries what the card shows.
     card, = read_factory_state(db_uri=world.db_uri).open_asks
     assert card.model_dump(mode="json")["draft_pr"] == {**CALL, "agent": "build"}
-    # Nothing reaches GitHub's branch or PR before the allow: only the visibility reads ran.
+    # Nothing reaches GitHub's branch or PR before the allow: only the reads of the repository and the branch's PRs ran.
     assert world.github.tip("alpha") is None and world.github.posted == []
-    assert {(request.method, request.path) for request in world.github.requests} == {("GET", ())}
+    assert {(request.method, request.path) for request in world.github.requests} == {("GET", ()), ("GET", ("pulls",))}
     await answer(world, row, ALLOW)
     result = await task
     assert result == DraftPrResult(repo="acme/alpha", number=100, url="https://github.com/acme/alpha/pull/100",
@@ -200,7 +200,7 @@ async def test_deny_returns_ask_denied_and_reaches_no_github_write(world, harnes
     await answer(world, await opened(world), DENY)
     assert await task == Refused("ask_denied")
     assert world.github.tip("alpha") is None and world.github.posted == [] and world.github.pushes == []
-    assert [request for request in world.github.requests if request.path] == []
+    assert {request.method for request in world.github.requests} == {"GET"}
     closed, = asks(world)
     assert (closed.state, closed.decision) == ("answered", "deny")
 
@@ -258,12 +258,54 @@ async def test_a_repeat_call_and_reviews_call_return_the_open_pr_build_opened(wo
     review = launch(world, "review-1", flow_agent="review")
     task = asyncio.create_task(call(world, token(review, "review-1")))
     row = await opened(world)
-    assert row.draft_pr["agent"] == "review"
+    # The ask names the PR the push updates, in place of a draft PR that wouldn't open.
+    assert row.draft_pr == {**CALL, "agent": "review", "open_pr": 100}
+    assert row.summary == "Push to acme/alpha#100?"
     await answer(world, row, ALLOW)
     assert await task == pr
     assert posts(world) == ["alpha"]
     assert world.github.tip("alpha") == git("rev-parse", BRANCH, cwd=world.checkouts["alpha"])
     assert len(asks(world)) == 3
+
+
+async def test_a_pr_that_closes_while_its_push_ask_is_open_opens_no_other_pr(world):
+    # The card showed no title or body, so the allow can't publish them in a new PR.
+    world.github.open(repo="alpha", at=START + timedelta(minutes=5))
+    scope = launch(world, "build-1")
+    task = asyncio.create_task(call(world, token(scope, "build-1")))
+    row = await opened(world)
+    assert row.draft_pr["open_pr"] == 100
+    world.github.close("alpha", 100)
+    await answer(world, row, ALLOW)
+    assert await task == Refused(
+        f"pr_closed: the push of {BRANCH} landed, but acme/alpha#100 closed while the ask was open, so no PR is open."
+        " Call the tool again to ask for a new draft PR")
+    assert posts(world) == [] and prs(world) == []
+    closed, = asks(world)
+    assert closed.draft_pr["failure"] == {
+        "missing": None,
+        "reason": "The push landed, but acme/alpha#100 closed while the ask was open, so no PR is open.",
+    }
+    again = asyncio.create_task(call(world, token(scope, "build-1")))
+    row = await opened(world)
+    assert row.summary == "Open a draft PR on acme/alpha?" and "open_pr" not in row.draft_pr
+    await answer(world, row, ALLOW)
+    assert (await again).number == 101
+
+
+async def test_an_unread_pr_list_asks_with_the_title_and_the_body(world):
+    # GitHub's list may hold an open PR, so the ask shows everything an allow could publish.
+    world.github.open(repo="alpha", at=START + timedelta(minutes=5))
+    world.github.denied_reads["alpha"] = (503, "Unavailable")
+    scope = launch(world, "build-1")
+    task = asyncio.create_task(call(world, token(scope, "build-1")))
+    row = await opened(world)
+    assert row.draft_pr == {**CALL, "agent": "build"}
+    assert row.summary == "Open a draft PR on acme/alpha?"
+    world.github.denied_reads.clear()
+    await answer(world, row, ALLOW)
+    assert ((result := await task).number, result.existing) == (100, True)
+    assert posts(world) == []
 
 
 async def test_a_closed_pr_on_the_branch_gets_a_new_draft(world):
@@ -770,8 +812,8 @@ async def test_github_refusing_the_draft_pr_returns_githubs_reason(world):
     await answer(world, await opened(world), ALLOW)
     assert await task == Refused(f"pr_refused: Validation Failed: No commits between main and {BRANCH}")
     assert prs(world) == []
-    # After the refusal the call read the branch's open PRs once more, and found none.
-    assert [request.method for request in world.github.requests if request.path] == ["GET", "POST", "GET"]
+    # The call read the branch's open PRs before its ask, after its push and once more after the refusal.
+    assert [request.method for request in world.github.requests if request.path] == ["GET", "GET", "POST", "GET"]
 
 
 async def test_a_branch_that_tracks_files_with_git_lfs_is_never_pushed(world):
@@ -1234,6 +1276,38 @@ async def test_a_claude_code_tabs_window_allow_is_the_calls_one_ask(world):
     assert result.number == 100 and world.github.tip("alpha") is not None
     closed, = asks(world)
     assert (closed.state, closed.decision, closed.answered_in) == ("answered", "allow_once", "inbox")
+
+
+async def test_a_claude_code_tabs_hook_ask_names_the_open_pr_and_is_the_calls_one_ask(world):
+    world.github.open(repo="alpha", at=START + timedelta(minutes=5))
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3)
+    row, = asks(world)
+    assert row.draft_pr == {**CALL, "agent": "build", "open_pr": 100}
+    assert row.summary == "Push to acme/alpha#100?"
+    await answer(world, row, ALLOW)
+    assert (await wait.wait()).body()["hookSpecificOutput"]["decision"] == {"behavior": "allow"}
+    result = await call(world, token(scope, "build-1"))
+    assert (result.number, result.existing) == (100, True)
+    assert len(asks(world)) == 1 and posts(world) == []
+
+
+async def test_a_tabs_allow_to_push_to_a_pr_that_closed_since_is_asked_again(world):
+    world.github.open(repo="alpha", at=START + timedelta(minutes=5))
+    scope = launch(world, "build-1", harness="claude_code")
+    _, wait = permission_request(world, scope, "build-1", 3)
+    hook_ask, = asks(world)
+    await answer(world, hook_ask, ALLOW)
+    await wait.wait()
+    world.github.close("alpha", 100)
+    task = asyncio.create_task(call(world, token(scope, "build-1")))
+    # The allowed card named a PR and showed no title or body, so the call asks again with them.
+    row = await own_ask(world)
+    assert row.ask_id != hook_ask.ask_id and row.summary == "Open a draft PR on acme/alpha?"
+    assert row.draft_pr == {**CALL, "agent": "build"}
+    assert world.github.tip("alpha") is None and posts(world) == []
+    await answer(world, row, ALLOW)
+    assert (await task).number == 101
 
 
 async def test_the_recorded_hook_through_the_tabs_hook_route_is_the_calls_one_ask(world):
