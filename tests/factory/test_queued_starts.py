@@ -72,13 +72,17 @@ def parser(tmp_path, add_work_item_project_resources):
     ))
 
 
-def _turn_after_sign_off(home, session_id):
-    """The turn that the sign-off's line starts in the agent."""
+def _hook(home, session_id, event, **data):
     with read_transaction(db_uri=home.db_uri) as db:
         row = db.get(FactorySessionRow, session_id)
         envelope = {"user_id": row.user_id, "project_id": row.project_id, "session_id": session_id,
                     "work_item_id": row.projection["work_item_id"], "harness": "claude_code", "source": "hook"}
-    append_event(db_uri=home.db_uri, event=ev.TurnStarted(**envelope, data=ev.TurnStartedData(turn_index=2, opened_by="user")))
+    append_event(db_uri=home.db_uri, event=event(**envelope, data=event.model_fields["data"].annotation(**data)))
+
+
+def _turn_after_sign_off(home, session_id):
+    """The turn that the sign-off's line starts in the agent."""
+    _hook(home, session_id, ev.TurnStarted, turn_index=2, opened_by="user")
 
 
 async def _build_signed_off(client, body, home, *, turn=True):
@@ -97,6 +101,41 @@ async def _build_signed_off(client, body, home, *, turn=True):
     if turn:
         _turn_after_sign_off(home, build)
     return build, review
+
+
+@pytest.mark.parametrize("opener", ["task_notification", "peer_message"])
+async def test_a_cut_turn_holds_the_queue_through_a_turn_the_person_did_not_open(api, body, factory_home, parser, opener):
+    """Claude Code opens a turn by itself once a background task ends. That turn finishes nothing the person stopped."""
+    async with api as client:
+        build, card = await _build_signed_off(client, body, factory_home)
+        assert (await _put(client, card, build)).status_code == 200
+        assert _shown(factory_home, card).waits_on == "turn"
+        _hook(factory_home, build, ev.TurnEnded, turn_index=2, reason="interrupt", user_stop=True, by_user=True)
+        _hook(factory_home, build, ev.TurnStarted, turn_index=3, opened_by=opener)
+        shown = _shown(factory_home, card)
+        assert (shown.waits_on, shown.needs_you) == ("cut", True)
+        _hook(factory_home, build, ev.TurnEnded, turn_index=3, reason="stop")
+        assert _shown(factory_home, card).waits_on == "cut"
+        assert await _listed(client) == {"ready": [], "waiting": 0}
+
+        # The person's own message goes on with the work, so the queue waits for that turn as it did before.
+        _hook(factory_home, build, ev.TurnStarted, turn_index=4, opened_by="user")
+        assert _shown(factory_home, card).waits_on == "turn"
+        _hook(factory_home, build, ev.TurnEnded, turn_index=4, reason="stop")
+        assert [ready["ask_id"] for ready in (await _listed(client))["ready"]] == [card.ask_id]
+
+
+async def test_a_start_clicked_after_the_cut_queues_behind_the_turn_that_runs(api, body, factory_home, parser):
+    async with api as client:
+        build, card = await _build_signed_off(client, body, factory_home)
+        assert (await _put(client, card, build)).status_code == 200
+        _hook(factory_home, build, ev.TurnEnded, turn_index=2, reason="interrupt", user_stop=True, by_user=True)
+        _hook(factory_home, build, ev.TurnStarted, turn_index=3, opened_by="task_notification")
+        assert _shown(factory_home, card).waits_on == "cut"
+        assert (await _put(client, card, build)).status_code == 200
+        assert _shown(factory_home, card).waits_on == "turn"
+        _hook(factory_home, build, ev.TurnEnded, turn_index=3, reason="stop")
+        assert [ready["ask_id"] for ready in (await _listed(client))["ready"]] == [card.ask_id]
 
 
 async def test_a_start_waits_for_the_working_build_and_starts_once_it_is_idle(api, body, factory_home, parser):

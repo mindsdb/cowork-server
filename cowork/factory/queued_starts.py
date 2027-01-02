@@ -33,7 +33,7 @@ from cowork.factory.go_records import engine_go_holds
 from cowork.factory.handoff_answers import HandoffStart
 from cowork.factory.models import AskRow, FactorySessionRow
 from cowork.factory.notifier import notifier_for
-from cowork.factory.session_state import SessionProjection
+from cowork.factory.session_state import CUT_STATES, SessionProjection
 from cowork.factory.sign_off_line import line_hold
 from cowork.factory.work_item_contracts import WRITERS, FlowAgent, WorkItem, WorkItemMode, WorkKind
 from cowork.factory.work_item_lock import work_item_lock
@@ -167,7 +167,8 @@ def _wait(*, session: Session, db_uri: str | None, row: AskRow, item: WorkItem, 
         return _Wait("end_agent", holder)
     if agent is None:
         return _Wait("turn")
-    if agent.state in {"stopped", "interrupted", "failed"} or agent.awaits_continue:
+    if (agent.state in CUT_STATES or agent.awaits_continue
+            or agent.cut_at is not None and agent.cut_at > queue.queued_at):
         return _Wait("cut", holder)
     if (agent.state not in {"idle", "waiting_outside"} or (agent.state == "idle" and held.holder_busy)
             or open_waits(session=session, session_id=agent.session_id)
