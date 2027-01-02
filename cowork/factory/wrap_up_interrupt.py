@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from uuid import NAMESPACE_OID, uuid5
 
 from cowork.factory.events import STREAM_SOURCES
 from cowork.factory.measurement_contracts import UNATTENDED_OPENERS
@@ -41,6 +42,9 @@ _KEY_PHASES = frozenset({"authorized", "dispatched"})
 #: The phases whose key nothing holds, so the turn's end is due.
 _DUE_PHASES = frozenset({"ready", "claimed", *_KEY_PHASES})
 _GRANT_STEPS = frozenset({"claimed", "authorized", "dispatched"})
+#: The openers of a turn the person didn't ask for after their Pause: Claude Code's own, and the start line, which
+#: Cowork gave the agent before the click.
+_UNASKED_OPENERS = UNATTENDED_OPENERS | {"start_line"}
 #: What kept the key from going, by the receipt that says so.
 _GAP_CAUSES: dict[str, WrapUpCause] = {
     "dialog": "turn_dialog", "no_row": "turn_no_row", "unconfirmed": "turn_running",
@@ -64,7 +68,7 @@ def _key_for(*, row: SessionProjection, attempt: StopAttempt, at: datetime, **ch
     from cowork.factory.session_wrap_up import show
 
     fresh = _moved(attempt=attempt, at=at, phase=key_phase(row=row), turn_index=row.stop_turn_index, ready_since=at,
-                   overdue=None, key_at=None, **changes)
+                   overdue=None, key_at=None, key_gap=None, **changes)
     return show(row=row, attempt=fresh, at=at)
 
 
@@ -132,17 +136,19 @@ def feedback(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAtt
 
     outcome = event.data.get("outcome")
     if outcome == "overdue" and attempt.overdue is None and attempt.phase in _DUE_PHASES:
-        return show(row=row, attempt=attempt.model_copy(update={"overdue": "turn_running"}), at=event.at)
+        return show(row=row, attempt=attempt.model_copy(update={"overdue": attempt.key_gap or "turn_running"}), at=event.at)
     if outcome == "awaiting_confirmation" and attempt.phase == "authorized":
         # The cancel was accepted, or its answer was lost. Either way the turn's own end says what followed.
         outcome = "dispatched"
     if outcome in _GRANT_STEPS and _PREVIOUS_PHASE[outcome] == attempt.phase:
-        sent = {"key_at": event.at, "overdue": None} if outcome == "dispatched" else {}
+        sent = {"key_at": event.at, "key_gap": None, "overdue": None} if outcome == "dispatched" else {}
         return show(row=row, attempt=_moved(attempt=attempt, at=event.at, phase=outcome, **sent), at=event.at)
     if outcome in _GAP_CAUSES and attempt.phase in {"ready", "claimed", "authorized"}:
         late = event.at >= (attempt.ready_since or event.at) + INTERRUPT_LIMIT
-        kept = _moved(attempt=attempt, at=event.at, phase=key_phase(row=row), retry=True,
-                      overdue=_GAP_CAUSES[outcome] if late else attempt.overdue)
+        gap = _GAP_CAUSES[outcome]
+        # The next claim names the turn that runs now, which can have started since the key was due.
+        kept = _moved(attempt=attempt, at=event.at, phase=key_phase(row=row), retry=True, turn_index=row.stop_turn_index,
+                      key_gap=gap, overdue=gap if late else attempt.overdue)
         return show(row=row, attempt=kept, at=event.at)
     return row
 
@@ -155,6 +161,9 @@ def ended_turn(*, current: SessionProjection, reduced: SessionProjection, event:
 
     if event.kind != "turn.ended" or event.data.get("turn_index") != reduced.turn_index:
         return None
+    if attempt.rests_as is not None and reduced.state in {"idle", "waiting_outside"}:
+        return _rest(row=reduced, line=attempt.rests_as, at=event.at)
+    attempt = attempt.model_copy(update={"turn_cut": event.data.get("reason") == "interrupt"})
     cancelled = reduced.state == "stopped" and current.harness in STREAM_SOURCES
     if cancelled or reduced.state in {"idle", "waiting_outside"}:
         # Background work the agent left running outlives the turn, and the note doesn't wait for it.
@@ -165,15 +174,65 @@ def ended_turn(*, current: SessionProjection, reduced: SessionProjection, event:
     return None
 
 
-def takes_the_key(*, row: SessionProjection, event: FactoryEventRow) -> bool:
-    """Whether the turn ``event`` started is one the person didn't ask for after the Pause, so the key goes to it too.
-    Code runs a message that waited in its queue once the turn before it ends, and reports it as the user's."""
-    return event.data.get("opened_by") in UNATTENDED_OPENERS or row.harness == "codex_engine"
+def takes_the_key(*, row: SessionProjection, event: FactoryEventRow, attempt: StopAttempt) -> bool:
+    """Whether the turn ``event`` started is one the person didn't ask for after the Pause, so the key goes to it too:
+    one Claude Code opened by itself, or the start line Cowork gave the agent. Code runs a message that waited in its
+    queue once the turn before it completed, and reports it as the user's. After a turn the key cut it runs none, so
+    that turn is the person's own."""
+    if event.data.get("opened_by") in _UNASKED_OPENERS:
+        return True
+    return row.harness == "codex_engine" and not attempt.turn_cut
 
 
 def start_again(*, row: SessionProjection, attempt: StopAttempt, at: datetime) -> SessionProjection:
     """Back to this step for a turn that runs on its own, before the note's text went."""
     return _key_for(row=row, attempt=attempt, at=at)
+
+
+def _rest(*, row: SessionProjection, line: LineCode, at: datetime) -> SessionProjection:
+    """The paused agent's row as it was before a turn opened by itself. The Pause counted once already, so no
+    ``stopped`` event follows."""
+    from cowork.factory.session_state import LineArguments
+
+    return row.model_copy(update={
+        "state": "stopped", "state_since": at, "stop_attempt": None, "stop_pending": None, "line_code": line,
+        "line_args": LineArguments(), "action_code": "resume", "background_tasks": 0,
+        "last_signal_at": max(row.last_signal_at, at),
+    })
+
+
+def wakes_a_paused_agent(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> bool:
+    """Whether ``event`` put a paused agent back to work with nobody asking: Claude Code opens a turn when a command
+    the agent left in the background finishes. Another session's message still wakes it, as it wakes a stopped one."""
+    from cowork.factory.session_wrap_up import STOPPED_LINES
+
+    return (event.kind == "turn.started" and event.data.get("opened_by") == "task_notification"
+            and current.state == "stopped" and current.line_code in STOPPED_LINES and reduced.state == "working")
+
+
+def pause_again(*, current: SessionProjection, reduced: SessionProjection, event: FactoryEventRow) -> SessionProjection:
+    """The row of a paused agent that a finished background command woke: a key ends that turn, and the row rests as it
+    did. The attempt's id comes from the turn, so a replay of the journal gives the same one."""
+    from cowork.factory.session_stops import StopAttempt
+
+    attempt = StopAttempt(
+        id=str(uuid5(NAMESPACE_OID, f"pause-again:{current.session_id}:{event.seq}")), how="wrap_up", interrupt_turn=True,
+        phase="ready", requested_at=event.at, turn_index=reduced.turn_index, deferred=True,
+        harness_session_id=reduced.harness_session_id, rests_as=current.line_code,
+    )
+    return _key_for(row=reduced, attempt=attempt, at=event.at)
+
+
+def earlier_prompt_started(*, reduced: SessionProjection, attempt: StopAttempt) -> SessionProjection:
+    """A prompt the person sent just before the click, whose turn the sidecar hears of just after it: the Pause is on
+    that turn. A key that is out may have ended it already, so no second one goes, and the turn's end or the next
+    receipt says which."""
+    from cowork.factory.session_wrap_up import show
+
+    if attempt.phase in _KEY_PHASES:
+        moved = attempt.model_copy(update={"turn_index": reduced.stop_turn_index})
+        return show(row=reduced, attempt=moved, at=attempt.requested_at)
+    return _key_for(row=reduced, attempt=attempt, at=attempt.requested_at)
 
 
 def earlier_turn_ended(*, current: SessionProjection, event: FactoryEventRow) -> SessionProjection:
@@ -193,8 +252,11 @@ def follow(*, current: SessionProjection, reduced: SessionProjection, event: Fac
     from cowork.factory.session_wrap_up import begin_note, show
 
     if event.kind == "turn.started" and reduced.turn_index != current.turn_index:
-        if takes_the_key(row=reduced, event=event):
+        if takes_the_key(row=reduced, event=event, attempt=attempt):
             return _key_for(row=reduced, attempt=attempt, at=event.at)
+        if attempt.rests_as is not None:
+            # The person's own prompt puts a paused agent back to work.
+            return reduced.model_copy(update={"stop_attempt": None, "stop_pending": None})
         if attempt.awaits_continuation:
             # Claude Code goes on after the limit with a prompt of its own, which its hook reports as the user's.
             return _key_for(row=reduced, attempt=attempt, at=event.at, awaits_continuation=False)

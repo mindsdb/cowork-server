@@ -1,7 +1,8 @@
 """Give an Anton agent its Stop's wrap-up text from the sidecar, since its chat has no terminal to type into.
 
-A Stop on a Working Anton agent waits for the agent's reply to end (``session_wrap_up.request``). Desktop main's
-stop-ready poll then claims the ready wrap-up. Once that ``request_stops`` call commits, the sidecar takes the grant
+The text waits for the agent's reply to end. The person's Pause cancels that reply first (``wrap_up_interrupt``), and a
+close or a Replace lets it finish (``session_wrap_up.request``). Desktop main's stop-ready poll then claims the ready
+wrap-up. Once that ``request_stops`` call commits, the sidecar takes the grant
 as desktop main does for a terminal, and starts the chat's next turn on ``WRAP_UP_TEXT`` in this process. The turn
 runs as the person's own send in the agent's chat would run: interactive, on Anton with the agent's model and effort,
 and as the desktop's local principal. The handler's ``wrap_up_attempt_id`` reaches the turn's ``TurnContext``

@@ -1,9 +1,10 @@
 """Give a Code mode engine agent its Stop's wrap-up text from the sidecar, since it has no terminal to type into.
 
-A Stop on a Working engine agent starts its wrap-up attempt ``ready`` (``session_wrap_up.request``), so the
-``request_stops`` call that records the Stop also claims it. After that call commits, the sidecar takes the grant
-as desktop main does for a terminal, and queues ``WRAP_UP_TEXT`` at the head of Code's queue with ``queue_turn``, so
-it runs as the very next turn, ahead of instructions the user queued earlier. The submission's
+The person's Pause first cancels the running turn (``wrap_up_interrupt``), and the stop-ready poll claims the text once
+that turn ended. A Pause that a close or a Replace asks for starts its attempt ``ready`` (``session_wrap_up.request``), so
+the write that records it also claims it. After the claim commits, the sidecar takes the grant as desktop main does for
+a terminal, and queues ``WRAP_UP_TEXT`` at the head of Code's queue with ``queue_turn``, so it runs as the very next
+turn, ahead of instructions the user queued earlier. The submission's
 ``wrap_up_attempt_id`` marks that turn's "Agent started" (``cowork.coding.turns.TurnExecutor``), which
 ``engine_event_map`` maps to a turn opened by "wrap_up". With no turn running, the text starts a new turn instead.
 Code runs neither the queue nor a pending go's build turn after the wrap-up turn, and the go waits for Resume.

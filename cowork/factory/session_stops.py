@@ -43,6 +43,14 @@ class StopAttempt(BaseModel):
     interrupt_turn: bool = False
     #: When a Pause's key went. ``sent_at`` stays the text's time alone.
     key_at: AwareDatetime | None = None
+    #: What kept a Pause's key from going at the last receipt that said so, until the key goes.
+    key_gap: WrapUpCause | None = None
+    #: Whether a Pause's key cut the turn it waited on, rather than the turn ending by itself. Code runs the next
+    #: message of its queue only after a turn that wasn't cut.
+    turn_cut: bool = False
+    #: The Paused line a key puts back once it ends a turn that a finished background task opened in a paused agent
+    #: (``wrap_up_interrupt.pause_again``). Its note is already written, so none is asked for.
+    rests_as: Literal["stopped_wrote_note", "stopped_no_note"] | None = None
     phase: StopPhase
     requested_at: AwareDatetime
     phase_at: AwareDatetime | None = None

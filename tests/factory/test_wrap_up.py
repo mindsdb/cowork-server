@@ -398,7 +398,8 @@ def test_a_turn_that_starts_while_the_text_waits_for_a_turn_end_becomes_the_one_
     _turn(uri, scope, 2)
     _end(uri, scope, 2, background=1)
     assert _phase(uri, "build") == "pending_outside"
-    _turn(uri, scope, 3, opened_by="task_notification")
+    # A turn that opens by itself gets the Pause's key (test_wrap_up_interrupt.py); the person's own prompt runs on.
+    _turn(uri, scope, 3)
     assert (_phase(uri, "build"), _row(uri, "build")["stop_attempt"]["turn_index"]) == ("awaiting_turn_end", 3)
     _turn(uri, scope, 4)
     assert _row(uri, "build")["stop_attempt"]["turn_index"] == 4

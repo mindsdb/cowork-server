@@ -1104,6 +1104,8 @@ def reduce_session(current: SessionProjection | None, event: FactoryEventRow) ->
             and row.last_stop_sent_at <= event.at <= row.state_since
             and (row.turn_index is None or reduced.turn_index is not None and reduced.turn_index > row.turn_index)):
         reduced = reduced.model_copy(update={"line_code": "stopped_then_sent", "last_stop_sent_at": None})
+    elif wrap_up_interrupt.wakes_a_paused_agent(current=row, reduced=reduced, event=event):
+        reduced = wrap_up_interrupt.pause_again(current=row, reduced=reduced, event=event)
     elif row.stop_attempt is not None or row.past_stops or kind == "stop.requested":
         reduced = apply_stop(current=row, reduced=reduced, event=event)
     if reduced.released_asks and (reduced.conversation_count != row.conversation_count or reduced.state == "done"):

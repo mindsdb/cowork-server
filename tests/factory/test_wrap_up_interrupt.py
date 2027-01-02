@@ -69,6 +69,11 @@ class PauseWorld(World):
     def pending(self) -> bool:
         return self.client.post(STOP_READY_PATH, headers=HEADERS).json()["pending"]
 
+    def interventions(self, name: str) -> list[str]:
+        with Session(create_engine(self.uri)) as db:
+            return [row.kind for row in db.exec(select(FactoryInterventionRecordRow).where(
+                FactoryInterventionRecordRow.session_id == name))]
+
     def stops(self) -> list[tuple[str, bool]]:
         return [(r.data["how"], r.data.get("wrote_note", False))
                 for r in events_after(db_uri=self.uri, after=0) if r.kind == "stopped"]
@@ -227,6 +232,136 @@ def test_a_limit_that_cut_the_turn_after_the_key_went_gets_a_new_key_when_it_pas
     assert world.pending() and world.unfinished("build") is None
     _limit_resumed(world, scope)
     assert world.claim("build")["step"] == "interrupt"
+
+
+def test_a_pause_before_the_start_line_stops_the_first_turn(world):
+    """Cowork gave the agent that line before the click, so its turn isn't the person's own prompt."""
+    scope = world.agent("build")
+    world.pause("build")
+    world.turn(scope, 2, opened_by="start_line", prompt="Start work item 00000012.")
+    assert world.shown("build") == ("stopping", "stopping_turn", "stop_now")
+    key = world.claim("build")
+    assert (key["step"], key["turn_index"]) == ("interrupt", 2)
+
+
+@pytest.mark.parametrize("key", ["due", "sent"])
+def test_a_prompt_sent_just_before_the_click_is_the_turn_the_pause_stops(world, key):
+    scope = world.agent("build")
+    first = world.pause("build")
+    world.receipt(first, "authorized")
+    if key == "sent":
+        world.receipt(first, "dispatched")
+    else:
+        world.receipt(first, "unconfirmed")
+    world.advance(-2)
+    world.turn(scope, 2, prompt="Sent as the click came")
+    world.advance(2)
+    assert world.shown("build") == ("stopping", "stopping_turn", "stop_now")
+    if key == "sent":
+        # The one key may have ended that turn, so no second one goes before the turn's end or its limit says so.
+        assert world.claim("build") is None
+        world.interrupted(scope, 2)
+        assert world.claim("build")["step"] == "note"
+    else:
+        again = world.claim("build")
+        assert (again["step"], again["turn_index"]) == ("interrupt", 2)
+
+
+def test_a_turn_that_opens_by_itself_ends_at_once_when_the_pause_waited_outside_the_turn(world):
+    scope = world.agent("build")
+    _end_with_background_task(world, scope, 1)
+    assert world.pause("build") is None
+    assert world.shown("build") == ("waiting_outside", "stop_wrap_up_waits_outside", "stop_now")
+    world.turn(scope, 2, opened_by="task_notification", prompt="The task finished")
+    key = world.claim("build")
+    assert (key["step"], key["turn_index"]) == ("interrupt", 2)
+
+
+def test_a_turn_that_opens_by_itself_after_the_notes_text_went_starts_no_second_note(world):
+    scope = world.agent("build")
+    _write_note(world, scope)
+    _end_with_background_task(world, scope, 2)
+    assert world.row("build")["stop_attempt"]["phase"] == "pending_outside"
+    world.turn(scope, 3, opened_by="task_notification", prompt="The task finished")
+    assert world.claim("build") is None
+    world.end(scope, 3)
+    assert world.shown("build")[0] == "stopped" and world.stops() == [("wrap_up", False)]
+
+
+@pytest.mark.parametrize("wrote", [True, False])
+def test_a_paused_agent_stays_paused_when_its_background_task_finishes(world, wrote):
+    scope = world.agent("build")
+    _write_note(world, scope)
+    if wrote:
+        world.card(scope)
+        _end_with_background_task(world, scope, 2)
+    else:
+        world.end(scope, 2)
+    paused = ("stopped", "stopped_wrote_note" if wrote else "stopped_no_note", "resume")
+    assert world.shown("build") == paused
+    counted = world.interventions("build")
+    world.turn(scope, 3, opened_by="task_notification", prompt="The task finished")
+    assert world.shown("build") == ("stopping", "stopping_turn", "stop_now")
+    assert world.pending()
+    key = world.claim("build")
+    assert key is None or (key["step"], key["turn_index"]) == ("interrupt", 3)
+    world.interrupted(scope, 3)
+    assert world.shown("build") == paused
+    assert world.claim("build") is None
+    assert (world.interventions("build"), world.stops()) == (counted, [("wrap_up", wrote)])
+
+
+@pytest.mark.parametrize(("opener", "line"), [("user", "working"), ("peer_message", "working")])
+def test_a_prompt_or_another_sessions_message_still_wakes_a_paused_agent(world, opener, line):
+    scope = world.agent("build")
+    _write_note(world, scope)
+    world.card(scope)
+    world.end(scope, 2)
+    world.turn(scope, 3, opened_by=opener, prompt="Go on")
+    assert world.shown("build")[:2] == ("working", line)
+    assert world.claim("build") is None
+
+
+def test_a_background_task_still_wakes_an_agent_that_a_plain_stop_ended(world):
+    scope = world.agent("build")
+    world.stop("build", "now")
+    world.interrupted(scope, 1)
+    world.turn(scope, 2, opened_by="task_notification", prompt="The task finished")
+    assert world.row("build")["stop_attempt"] is None or world.row("build")["stop_attempt"]["how"] == "now"
+    assert world.shown("build")[0] == "working"
+
+
+def test_the_persons_prompt_while_a_paused_agent_rests_again_puts_it_back_to_work(world):
+    scope = world.agent("build")
+    _write_note(world, scope)
+    world.card(scope)
+    world.end(scope, 2)
+    world.turn(scope, 3, opened_by="task_notification", prompt="The task finished")
+    world.turn(scope, 4, prompt="Go on")
+    assert world.shown("build")[:2] == ("working", "working")
+    assert world.row("build")["stop_attempt"] is None
+
+
+@pytest.mark.parametrize("harness", ["claude_code", "codex_tab", "codex_engine"])
+def test_a_prompt_the_person_sends_before_the_notes_turn_runs_to_its_end(world, harness):
+    """Code runs nothing from its queue after a turn that the key cut, so there too the prompt is the person's."""
+    scope = world.agent("build", harness=harness)
+    world.pause("build")
+    world.interrupted(scope, 1)
+    world.turn(scope, 2, prompt="One more thing")
+    assert world.shown("build") == ("stopping", "stopping_wrap_up", "stop_now")
+    assert world.claim("build") is None
+    world.end(scope, 2)
+    assert world.row("build")["stop_attempt"]["step"] == "note"
+
+
+@pytest.mark.parametrize(("receipt", "cause"), [("dialog", "turn_dialog"), ("no_row", "turn_no_row")])
+def test_the_poll_that_finds_the_key_late_names_what_kept_it(world, receipt, cause):
+    world.agent("build")
+    world.receipt(world.pause("build"), receipt)
+    world.advance(25)
+    world.pending()
+    assert world.unfinished("build") == cause
 
 
 def test_the_persons_own_prompt_after_the_pause_runs_to_its_end_before_the_note(world):
@@ -410,6 +545,13 @@ def test_a_key_that_goes_after_a_late_failure_takes_the_failure_off_the_row(worl
     assert world.shown("build") == ("stopping", "stopping_turn", "stop_now")
 
 
+def _end_with_background_task(world, scope, index: int) -> None:
+    append_event(db_uri=world.uri, event=events.TurnEnded(
+        **scope, source="hook", harness_session_id="conversation", at=world.at,
+        data=events.TurnEndedData(turn_index=index, reason="stop", background_tasks=events.BackgroundTasks(count=1)),
+    ))
+
+
 def _write_note(world, scope) -> None:
     world.send_key(world.pause("build"))
     world.interrupted(scope, 1)
@@ -429,6 +571,34 @@ def test_a_note_that_takes_over_two_minutes_reads_pause_not_finished_and_a_late_
     world.card(scope)
     world.end(scope, 2)
     assert world.shown("build") == ("stopped", "stopped_wrote_note", "resume")
+
+
+def test_the_limit_counts_for_a_note_turn_that_only_the_agent_list_reports(world):
+    """An agent whose hooks don't arrive reports its turns through Claude Code's agent list, which names no opener."""
+    scope = world.agent("build")
+    with Session(create_engine(world.uri)) as db:
+        stored = db.get(FactorySessionRow, "build")
+        stored.projection = {**stored.projection, "seen_hook": False}
+        db.add(stored)
+        db.commit()
+    world.send_key(world.pause("build"))
+    world.interrupted(scope, 1, source="agent_view", reason="unknown")
+    note = world.claim("build")
+    world.receipt(note, "authorized")
+    # A receipt at the key's own time reads as the key's, sent again.
+    world.advance(1)
+    world.receipt(note, "dispatched")
+    append_event(db_uri=world.uri, event=events.TurnStarted(
+        **scope, source="agent_view", harness_session_id="conversation", at=world.at,
+        data=events.TurnStartedData(turn_index=2, opened_by="user"),
+    ))
+    assert world.row("build")["stop_attempt"]["phase"] == "dispatched"
+    world.advance(119)
+    assert world.pending() and world.unfinished("build") is None
+    world.advance(1)
+    assert world.pending() and world.unfinished("build") == "note_running"
+    world.interrupted(scope, 2, source="agent_view", reason="unknown")
+    assert world.shown("build")[0] == "stopped"
 
 
 def test_the_time_an_ask_waited_in_the_notes_turn_does_not_count(world):
